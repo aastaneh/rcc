@@ -118,3 +118,7 @@ Releases: push a `v*` tag; `.github/workflows/release.yml` builds every target a
 publishes the archives.
 
 See [docs/PLAN.md](docs/PLAN.md) for the roadmap.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

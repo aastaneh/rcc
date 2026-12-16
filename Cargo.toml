@@ -2,6 +2,9 @@
 name = "rcc"
 version = "0.1.0"
 edition = "2024"
+description = "Review AWS CodeCommit pull requests in the terminal"
+license = "MIT"
+repository = "https://github.com/aastaneh/rcc"
 
 [dependencies]
 anyhow = "1.0.105"
