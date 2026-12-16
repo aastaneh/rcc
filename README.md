@@ -5,6 +5,23 @@ Review AWS CodeCommit pull requests in your terminal.
 rcc uses a mutt-style screen stack (repositories → pull requests → PR overview → diff
 pager) with less/vim keys, syntax-highlighted diffs and inline comment threads.
 
+## Install
+
+Download a prebuilt binary into `~/bin` (Linux binaries are static, so they run on any
+distribution):
+
+```sh
+# Linux x86_64; for others use aarch64-unknown-linux-musl, aarch64-apple-darwin
+# (Apple silicon) or x86_64-apple-darwin (Intel Mac)
+target=x86_64-unknown-linux-musl
+curl -fsSL https://github.com/aastaneh/rcc/releases/latest/download/rcc-$target.tar.gz \
+  | tar xz -C ~/bin --strip-components=1 rcc-$target/rcc
+```
+
+Each archive has a `.sha256` file next to it on the
+[releases page](https://github.com/aastaneh/rcc/releases). Or build from source with
+`cargo install --git https://github.com/aastaneh/rcc`.
+
 ## Usage
 
 ```sh
@@ -96,5 +113,8 @@ check needs `GetMergeConflicts`. Acting on PRs needs `UpdatePullRequestApprovalS
 cargo build --release     # binary at target/release/rcc
 cargo test
 ```
+
+Releases: push a `v*` tag; `.github/workflows/release.yml` builds every target and
+publishes the archives.
 
 See [docs/PLAN.md](docs/PLAN.md) for the roadmap.

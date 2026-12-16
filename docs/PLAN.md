@@ -117,9 +117,12 @@ ratatui. It follows the feature set of
    - `|` sends a `git diff`-style patch (tabs and missing final newlines intact, so
      `git apply` takes it), then waits for Enter like mutt (`wait_after_pipe = false`
      to skip).
-5. **Release**: GitHub repo, CI (fmt, clippy, tests), cargo-dist release binaries for
-   linux-musl x86_64/aarch64 and macOS. Install with
-   `curl -L …/rcc-x86_64-unknown-linux-musl.tar.xz | tar xJ -C ~/bin`.
+5. **Release**: GitHub repo, CI (fmt, clippy, tests), release binaries for
+   linux-musl x86_64/aarch64 and macOS (Apple silicon and Intel). A plain Actions
+   workflow instead of cargo-dist: four native builds (GitHub's ARM runners build
+   aarch64 Linux natively) and `gh release create`, with nothing generated to keep in
+   sync. Install with
+   `curl -fsSL …/releases/latest/download/rcc-x86_64-unknown-linux-musl.tar.gz | tar xz …`.
 
 ## Later
 
