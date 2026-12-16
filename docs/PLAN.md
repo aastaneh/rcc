@@ -1,0 +1,89 @@
+# rcc plan
+
+rcc is a terminal UI for reviewing AWS CodeCommit pull requests, written in Rust with
+ratatui. It follows the feature set of
+[review-codecommit](https://github.com/watany-dev/review-codecommit), with a different UI.
+
+## Principles
+
+- **The mutt model.** A stack of full-screen views, one thing focused at a time. No
+  permanent side panes.
+- **Familiar keys.** mutt on list screens, less/vim in the pager, a hint line on every
+  screen. The usual arrow, PgUp/PgDn and Home/End keys always work too. No Ctrl-heavy
+  schemes, which clash with terminals, tmux and flow control.
+- **Standard Linux tools where possible.** `$VISUAL`/`$EDITOR` for writing, `|` to pipe diffs
+  to any command, `!` for a shell.
+
+## Screens
+
+1. **Repository index**: list of repos, `/` to filter. Skipped when a repo is given on
+   the command line.
+2. **PR index**: PR number, title, author, branch, age, status. `l` limits, `o` sorts, the
+   list loads more as you scroll.
+3. **PR overview** (like mutt's attachment menu): description, approval rules, files with
+   viewed marks, general discussion, outdated inline comments. Choosing a file opens the
+   pager at that file.
+4. **Pager**: full-width diff of all files, with syntax highlighting, context folding and
+   inline comment threads.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `j`/`k`, `↓`/`↑` | move |
+| `Space`/`b`, `PgDn`/`PgUp`, `^f`/`^b` | page down / up |
+| `^d`/`^u` | half page |
+| `g`/`G`, `Home`/`End` | top / bottom |
+| `Enter`/`→` | open |
+| `q`/`Esc`/`←` | back (only `q` quits, from the repository list) |
+| `$`/`^r` | reload |
+| `?` | help for the current screen |
+| `/` (repos) | filter |
+| `l` (PRs) | limit: words match title/author, `status:open\|closed\|merged`, `author:NAME` |
+| `o` (PRs) | cycle sort: updated, created, number, author |
+| `Tab` (overview) | next unviewed file |
+| `v` (overview, pager) | toggle file viewed |
+| `]c`/`[c` | next / previous change |
+| `]f`/`[f` | next / previous file |
+| `Tab` (pager) | mark file viewed, go to next unviewed |
+| `z` | full files ↔ context only (`-U N`, default 3) |
+| `Enter` (pager) | show hidden lines / fold or unfold a thread |
+| `o` (pager) | fold or unfold a comment thread |
+| `/`, `n`/`N` | search, next / previous match |
+
+Planned for later phases: `c` comment, `r` reply, `e` edit, `d` delete, `+` react,
+`a`/`A` approve/revoke, `M` merge, `X` close, `s` split view, `|` pipe, `!` shell.
+
+## Decisions
+
+- Diffs compare the **merge base** with the source tip (like GitHub's three-dot diff), not
+  the destination tip.
+- Inline comments made on an older revision are listed as **outdated** in the overview,
+  because their line numbers may no longer match.
+- **Viewed marks persist** in `$XDG_STATE_HOME/rcc/viewed.json` (usually
+  `~/.local/state/rcc/`), keyed by blob id. A mark clears itself when new commits change
+  the file.
+- `?` is help everywhere. Search backward with `/` and then `N`.
+- Myers diff from the `similar` crate, with a 2-second limit for pathological inputs.
+- Files over 20,000 lines are shown without highlighting.
+
+## Phases
+
+1. **Read-only review** ✅: CLI, all four screens, unified diff, syntax highlighting,
+   inline and general comments, folding, search, persisted viewed state, help.
+2. **Commenting**: new, inline, reply, edit, delete and react, all written in `$EDITOR`
+   from a git-commit-style template (`#` lines ignored, empty file aborts).
+3. **PR actions**: approve/revoke, merge (fast-forward/squash/three-way, with a conflict
+   check first), close, showing one commit at a time, activity timeline.
+4. **Polish**: split view (`s`, with automatic fallback on narrow terminals), `|` and `!`,
+   highlighting of changed words within a line, config file
+   (`~/.config/rcc/config.toml`).
+5. **Release**: GitHub repo, CI (fmt, clippy, tests), cargo-dist release binaries for
+   linux-musl x86_64/aarch64 and macOS. Install with
+   `curl -L …/rcc-x86_64-unknown-linux-musl.tar.xz | tar xJ -C ~/bin`.
+
+## Later
+
+- `rcc create`: open a PR from the current git branch, with title and description written
+  in `$EDITOR`.
+- Auto-refresh, and marking PRs updated since you last looked (like mutt's `N` flag).

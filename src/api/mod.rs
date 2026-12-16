@@ -1,0 +1,35 @@
+//! The CodeCommit operations rcc needs, behind a trait so tests can use an in-memory fake.
+
+mod aws;
+#[cfg(test)]
+pub mod fake;
+
+pub use aws::AwsApi;
+
+use crate::model::*;
+use anyhow::Result;
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait Api: Send + Sync {
+    async fn list_repositories(&self) -> Result<Vec<String>>;
+    /// One page of PR ids plus the token for the next page.
+    async fn list_pull_requests(
+        &self,
+        repo: &str,
+        status: ListStatus,
+        token: Option<String>,
+    ) -> Result<(Vec<String>, Option<String>)>;
+    async fn get_pull_request(&self, id: &str) -> Result<PullRequest>;
+    async fn get_differences(
+        &self,
+        repo: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<Vec<FileChange>>;
+    async fn get_blob(&self, repo: &str, blob_id: &str) -> Result<Vec<u8>>;
+    /// Every comment on the PR, across all revisions.
+    async fn get_comments(&self, repo: &str, pr_id: &str) -> Result<Vec<CommentGroup>>;
+    async fn get_approvals(&self, pr_id: &str, revision: &str) -> Result<Vec<Approval>>;
+    async fn evaluate_rules(&self, pr_id: &str, revision: &str) -> Result<Evaluation>;
+}
