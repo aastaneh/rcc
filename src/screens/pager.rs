@@ -2,6 +2,7 @@
 //! context folding and inline comment threads.
 
 use crate::app::{Action, Ctx, PrState, Prompt, PromptKind};
+use crate::compose;
 use crate::diff::{DiffLine, FileDiff, LineKind};
 use crate::model::Side;
 use crate::tasks::ScreenId;
@@ -30,6 +31,13 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     ("o", "fold or unfold the comment thread under the cursor"),
     ("/  n N", "search; next / previous match"),
+    ("", "Comments (written in $VISUAL / $EDITOR)"),
+    ("c", "comment on the diff line under the cursor"),
+    ("C", "comment on the whole PR"),
+    ("r", "reply to the comment under the cursor"),
+    ("e", "edit the comment under the cursor (yours only)"),
+    ("d", "delete the comment under the cursor (yours only)"),
+    ("+", "react to the comment under the cursor"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,16 +55,20 @@ pub enum RowKind {
     CommentHeader {
         thread: usize,
         item: usize,
+        id: String,
     },
     CommentBody {
         thread: usize,
+        item: usize,
         depth: usize,
         text: String,
+        id: String,
     },
     Folded {
         thread: usize,
         depth: usize,
         hidden: usize,
+        id: String,
     },
     Blank,
 }
@@ -68,11 +80,12 @@ pub struct Row {
 }
 
 /// What the cursor was on, so it can stay put when rows are rebuilt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Anchor {
     File(usize),
     Line(usize, usize),
-    Thread(usize),
+    /// A comment, by id: stays put when threads are reloaded.
+    Comment(String),
 }
 
 pub struct PagerScreen {
@@ -85,8 +98,8 @@ pub struct PagerScreen {
     scroll: usize,
     page: usize,
     full: bool,
-    /// Per-thread fold state the user chose; threads not here use the default.
-    folds: HashMap<usize, bool>,
+    /// Fold state the user chose, by root comment id; other threads use the default.
+    folds: HashMap<String, bool>,
     expanded: HashSet<(usize, usize)>,
     anchor: Option<Anchor>,
     search: Option<String>,
@@ -128,27 +141,38 @@ impl PagerScreen {
         Some(match &r.kind {
             RowKind::Line { idx, .. } => Anchor::Line(r.file, *idx),
             RowKind::Hidden { start, .. } => Anchor::Line(r.file, *start),
-            RowKind::CommentHeader { thread, .. }
-            | RowKind::CommentBody { thread, .. }
-            | RowKind::Folded { thread, .. } => Anchor::Thread(*thread),
+            RowKind::CommentHeader { id, .. }
+            | RowKind::CommentBody { id, .. }
+            | RowKind::Folded { id, .. } => Anchor::Comment(id.clone()),
             _ => Anchor::File(r.file),
         })
     }
 
-    fn find_anchor(&self, a: Anchor) -> Option<usize> {
+    fn find_anchor(&self, a: &Anchor) -> Option<usize> {
         let exact = self.rows.iter().position(|r| match (a, &r.kind) {
-            (Anchor::Line(f, i), RowKind::Line { idx, .. }) => r.file == f && *idx == i,
+            (Anchor::Line(f, i), RowKind::Line { idx, .. }) => r.file == *f && idx == i,
             (Anchor::Line(f, i), RowKind::Hidden { start, len }) => {
-                r.file == f && (*start..start + len).contains(&i)
+                r.file == *f && (*start..start + len).contains(i)
             }
-            (Anchor::Thread(t), RowKind::CommentHeader { thread, .. }) => *thread == t,
-            (Anchor::File(f), RowKind::FileHeader) => r.file == f,
+            (Anchor::Comment(c), RowKind::CommentHeader { id, .. }) => id == c,
+            (Anchor::Comment(c), RowKind::Folded { id, .. }) => id == c,
+            (Anchor::File(f), RowKind::FileHeader) => r.file == *f,
             _ => false,
         });
         exact.or_else(|| match a {
-            Anchor::Line(f, _) => self.find_anchor(Anchor::File(f)),
+            Anchor::Line(f, _) => self.find_anchor(&Anchor::File(*f)),
             _ => None,
         })
+    }
+
+    /// The (thread, item) of the comment under the cursor.
+    fn comment_at(&self) -> Option<(usize, usize)> {
+        match &self.rows.get(self.cursor)?.kind {
+            RowKind::CommentHeader { thread, item, .. }
+            | RowKind::CommentBody { thread, item, .. } => Some((*thread, *item)),
+            RowKind::Folded { thread, .. } => Some((*thread, 0)),
+            _ => None,
+        }
     }
 
     /// Marks rows stale, remembering where the cursor is.
@@ -168,8 +192,11 @@ impl PagerScreen {
         // Where the cursor sits on screen, so rows loading above it don't move the view.
         let offset = self.cursor.saturating_sub(self.scroll);
         let folds = &self.folds;
-        let is_folded =
-            |i: usize, t: &Thread| *folds.get(&i).unwrap_or(&(t.items.len() >= AUTO_FOLD_AT));
+        let is_folded = |_: usize, t: &Thread| {
+            *folds
+                .get(&t.root().id)
+                .unwrap_or(&(t.items.len() >= AUTO_FOLD_AT))
+        };
         let context = if self.full { None } else { Some(context) };
         self.rows = build_rows(
             state,
@@ -183,12 +210,12 @@ impl PagerScreen {
         if !self.placed && state.files.is_some() {
             self.placed = true;
             if let Some(f) = self.start_file
-                && let Some(i) = self.find_anchor(Anchor::File(f))
+                && let Some(i) = self.find_anchor(&Anchor::File(f))
             {
                 self.cursor = i;
                 self.pin_top = true;
             }
-        } else if let Some(i) = anchor.and_then(|a| self.find_anchor(a)) {
+        } else if let Some(i) = anchor.and_then(|a| self.find_anchor(&a)) {
             // Same row, new index: not a user move, so keep its place on screen.
             let moved = self.drawn_cursor != self.cursor;
             self.cursor = i;
@@ -256,23 +283,62 @@ impl PagerScreen {
     }
 
     fn toggle_fold(&mut self, state: &PrState) -> bool {
-        let thread = match self.rows.get(self.cursor).map(|r| &r.kind) {
-            Some(RowKind::CommentHeader { thread, .. })
-            | Some(RowKind::CommentBody { thread, .. })
-            | Some(RowKind::Folded { thread, .. }) => *thread,
-            _ => return false,
+        let Some((thread, _)) = self.comment_at() else {
+            return false;
         };
         let Some(t) = state.threads.as_ref().and_then(|t| t.get(thread)) else {
             return false;
         };
+        let root = t.root().id.clone();
         let folded = *self
             .folds
-            .get(&thread)
+            .get(&root)
             .unwrap_or(&(t.items.len() >= AUTO_FOLD_AT));
-        self.folds.insert(thread, !folded);
-        self.anchor = Some(Anchor::Thread(thread));
+        self.folds.insert(root.clone(), !folded);
+        self.anchor = Some(Anchor::Comment(root));
         self.built = None;
         true
+    }
+
+    /// Handles the comment keys: c C r e d +.
+    fn comment_key(&self, c: char, state: &PrState) -> Result<Action, String> {
+        let under = self.comment_at().and_then(|(t, i)| {
+            let thread = state.threads.as_ref()?.get(t)?;
+            Some((thread, i))
+        });
+        let need = || under.ok_or_else(|| "Move the cursor onto a comment first.".to_string());
+        Ok(match c {
+            'C' => Action::Edit(compose::general_comment(state)?),
+            'c' => {
+                match self.rows.get(self.cursor) {
+                    Some(Row {
+                        file,
+                        kind: RowKind::Line { idx, .. },
+                    }) => Action::Edit(compose::inline_comment(state, *file, *idx)?),
+                    _ => return Err(
+                        "Move to a diff line to comment on it, or press C to comment on the PR."
+                            .into(),
+                    ),
+                }
+            }
+            'r' => {
+                let (t, i) = need()?;
+                Action::Edit(compose::reply(state, t, i))
+            }
+            'e' => {
+                let (t, i) = need()?;
+                Action::Edit(compose::edit(state, &t.items[i])?)
+            }
+            'd' => {
+                let (t, i) = need()?;
+                Action::Choose(compose::delete(&t.items[i])?)
+            }
+            '+' => {
+                let (t, i) = need()?;
+                Action::Choose(compose::react(&t.items[i]))
+            }
+            _ => Action::None,
+        })
     }
 
     pub fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
@@ -325,7 +391,7 @@ impl PagerScreen {
                 let next = (1..=n)
                     .map(|k| (cur + k) % n)
                     .find(|&i| !state.is_viewed(ctx.viewed, i));
-                match next.and_then(|f| self.find_anchor(Anchor::File(f))) {
+                match next.and_then(|f| self.find_anchor(&Anchor::File(f))) {
                     Some(i) => {
                         self.cursor = i;
                         self.pin_top = true;
@@ -371,6 +437,12 @@ impl PagerScreen {
                     label: "Search: ".into(),
                     input: String::new(),
                 });
+            }
+            KeyCode::Char(c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+')) => {
+                match self.comment_key(c, state) {
+                    Ok(action) => return action,
+                    Err(e) => ctx.fail(e),
+                }
             }
             KeyCode::Char(c @ ('n' | 'N')) => {
                 if let Some(e) = self.search_next(state, c == 'n') {
@@ -436,7 +508,8 @@ impl PagerScreen {
             ("Tab", "viewed+next"),
             ("z", "context"),
             ("/", "search"),
-            ("o", "fold"),
+            ("c", "comment"),
+            ("r", "reply"),
             ("?", "help"),
             ("q", "back"),
         ]
@@ -514,7 +587,7 @@ fn row_text<'a>(state: &'a PrState, row: &'a Row) -> Option<&'a str> {
         RowKind::Line { line, .. } => Some(file_diff(state, row.file)?.text(line)),
         RowKind::FileHeader => Some(state.files.as_ref()?.get(row.file)?.change.path()),
         RowKind::CommentBody { text, .. } | RowKind::Notice(text) => Some(text),
-        RowKind::CommentHeader { thread, item } => Some(
+        RowKind::CommentHeader { thread, item, .. } => Some(
             &state
                 .threads
                 .as_ref()?
@@ -770,6 +843,7 @@ fn push_thread(
             kind: RowKind::CommentHeader {
                 thread: ti,
                 item: ii,
+                id: item.comment.id.clone(),
             },
         });
         for text in comment_body(item, width) {
@@ -777,8 +851,10 @@ fn push_thread(
                 file,
                 kind: RowKind::CommentBody {
                     thread: ti,
+                    item: ii,
                     depth: item.depth,
                     text,
+                    id: item.comment.id.clone(),
                 },
             });
         }
@@ -790,6 +866,7 @@ fn push_thread(
                 thread: ti,
                 depth: 1,
                 hidden: t.items.len() - 1,
+                id: t.root().id.clone(),
             },
         });
     }
@@ -820,23 +897,22 @@ fn comment_header(item: &ThreadItem) -> String {
     format!("{arrow}{} · {}{badges}", c.author, ui::ago(c.created))
 }
 
-/// A whole thread as lines, for the overview.
+/// A whole thread as lines for the overview, each with the index of its comment.
 pub fn thread_lines(
     t: &Thread,
     width: usize,
     base: usize,
-    _folded: bool,
     p: Palette,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, usize)> {
     let mut out = vec![];
-    for item in &t.items {
+    for (i, item) in t.items.iter().enumerate() {
         let pad = " ".repeat(base + indent(item.depth));
-        out.push(Line::styled(
-            format!("{pad}{}", comment_header(item)),
-            p.comment(),
+        out.push((
+            Line::styled(format!("{pad}{}", comment_header(item)), p.comment()),
+            i,
         ));
         for l in comment_body(item, width.saturating_sub(base)) {
-            out.push(Line::raw(format!("{pad}  {l}")));
+            out.push((Line::raw(format!("{pad}  {l}")), i));
         }
     }
     out
@@ -895,7 +971,7 @@ fn render_row(
                 p.dim(),
             ),
         ]),
-        RowKind::CommentHeader { thread, item } => {
+        RowKind::CommentHeader { thread, item, .. } => {
             let Some(it) = state
                 .threads
                 .as_ref()

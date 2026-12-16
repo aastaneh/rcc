@@ -50,9 +50,14 @@ ratatui. It follows the feature set of
 | `Enter` (pager) | show hidden lines / fold or unfold a thread |
 | `o` (pager) | fold or unfold a comment thread |
 | `/`, `n`/`N` | search, next / previous match |
+| `c` (pager) | comment on the diff line under the cursor |
+| `c` (overview), `C` | comment on the whole PR |
+| `r` | reply to the comment under the cursor |
+| `e` / `d` | edit / delete the comment under the cursor (y/N confirm) |
+| `+` then `1`–`8` | react 👍 👎 😄 🎉 😕 ❤️ 🚀 👀 |
 
-Planned for later phases: `c` comment, `r` reply, `e` edit, `d` delete, `+` react,
-`a`/`A` approve/revoke, `M` merge, `X` close, `s` split view, `|` pipe, `!` shell.
+Planned for later phases: `a`/`A` approve/revoke, `M` merge, `X` close, `s` split view,
+`|` pipe, `!` shell.
 
 ## Decisions
 
@@ -64,6 +69,16 @@ Planned for later phases: `c` comment, `r` reply, `e` edit, `d` delete, `+` reac
   `~/.local/state/rcc/`), keyed by blob id. A mark clears itself when new commits change
   the file.
 - `?` is help everywhere. Search backward with `/` and then `N`.
+- Comments are written in `$VISUAL`, then `$EDITOR`, then `vi`, run through `sh -c` so
+  the variable may include arguments. The file has your text above a git-style scissors
+  line (`# --- >8 ---`) and context below it. Only the scissors line and what follows are
+  dropped, so Markdown headings survive. An empty message cancels. If a post fails, the
+  text is offered again the next time you write for the same target.
+- Inline comments use the PR's destination commit as `beforeCommitId` (as the original
+  tool does). A comment on a deleted line is anchored to the old file version, every
+  other line to the new one.
+- Terminal input is read on a thread that rcc pauses while the editor runs, so the
+  editor never loses keystrokes.
 - Myers diff from the `similar` crate, with a 2-second limit for pathological inputs.
 - Files over 20,000 lines are shown without highlighting.
 
@@ -71,8 +86,8 @@ Planned for later phases: `c` comment, `r` reply, `e` edit, `d` delete, `+` reac
 
 1. **Read-only review** ✅: CLI, all four screens, unified diff, syntax highlighting,
    inline and general comments, folding, search, persisted viewed state, help.
-2. **Commenting**: new, inline, reply, edit, delete and react, all written in `$EDITOR`
-   from a git-commit-style template (`#` lines ignored, empty file aborts).
+2. **Commenting** ✅: new, inline, reply, edit, delete and react, all written in
+   `$EDITOR` from a git-commit-style template.
 3. **PR actions**: approve/revoke, merge (fast-forward/squash/three-way, with a conflict
    check first), close, showing one commit at a time, activity timeline.
 4. **Polish**: split view (`s`, with automatic fallback on narrow terminals), `|` and `!`,

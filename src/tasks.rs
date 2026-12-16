@@ -2,6 +2,7 @@
 //! so the interface never blocks on the network.
 
 use crate::api::Api;
+use crate::compose::WriteOp;
 use crate::diff::FileDiff;
 use crate::highlight::Highlighter;
 use crate::model::*;
@@ -45,6 +46,12 @@ pub enum Msg {
         pr_id: String,
         generation: u64,
         result: Result<Vec<CommentGroup>>,
+    },
+    /// A write finished; Ok carries the message to show.
+    Written {
+        pr_id: String,
+        generation: u64,
+        result: Result<&'static str>,
     },
     Approvals {
         pr_id: String,
@@ -134,6 +141,39 @@ impl Spawner {
             .await;
             let _ = tx.send(Msg::PrPage {
                 screen,
+                generation,
+                result,
+            });
+        });
+    }
+
+    /// Runs a write, then reports back so the app can reload comments.
+    pub fn write(&self, op: WriteOp, pr_id: String, generation: u64) {
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let done = op.done_message();
+            let result = match op {
+                WriteOp::Post(target, text) => api.post_comment(&target, &text).await,
+                WriteOp::Reply(id, text) => api.post_reply(&id, &text).await,
+                WriteOp::Update(id, text) => api.update_comment(&id, &text).await,
+                WriteOp::Delete(id) => api.delete_comment(&id).await,
+                WriteOp::React(id, code) => api.put_reaction(&id, &code).await,
+            }
+            .map(|_| done);
+            let _ = tx.send(Msg::Written {
+                pr_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    pub fn load_comments(&self, repo: String, pr_id: String, generation: u64) {
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let result = api.get_comments(&repo, &pr_id).await;
+            let _ = tx.send(Msg::Comments {
+                pr_id,
                 generation,
                 result,
             });

@@ -32,4 +32,12 @@ pub trait Api: Send + Sync {
     async fn get_comments(&self, repo: &str, pr_id: &str) -> Result<Vec<CommentGroup>>;
     async fn get_approvals(&self, pr_id: &str, revision: &str) -> Result<Vec<Approval>>;
     async fn evaluate_rules(&self, pr_id: &str, revision: &str) -> Result<Evaluation>;
+
+    /// A new comment on the PR; inline when `location` is given.
+    async fn post_comment(&self, target: &CommentTarget, content: &str) -> Result<()>;
+    async fn post_reply(&self, in_reply_to: &str, content: &str) -> Result<()>;
+    async fn update_comment(&self, comment_id: &str, content: &str) -> Result<()>;
+    async fn delete_comment(&self, comment_id: &str) -> Result<()>;
+    /// Sets the caller's reaction (a short code like `:thumbsup:`).
+    async fn put_reaction(&self, comment_id: &str, reaction: &str) -> Result<()>;
 }

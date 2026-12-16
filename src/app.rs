@@ -1,6 +1,8 @@
 //! The screen stack, input routing and shared PR state.
 
+use crate::compose::{Choice, EditIntent, Purpose, WriteOp};
 use crate::diff::FileDiff;
+use crate::editor;
 use crate::model::*;
 use crate::screens::{Screen, overview::OverviewScreen, prs::PrsScreen, repos::ReposScreen};
 use crate::tasks::{Msg, Spawner};
@@ -139,7 +141,7 @@ impl PrState {
                 Ok(a) => self.approvals = Some(a),
                 Err(e) => self.errors.push(format!("Loading approvals: {e:#}")),
             },
-            Msg::Repos { .. } | Msg::PrPage { .. } => {}
+            Msg::Repos { .. } | Msg::PrPage { .. } | Msg::Written { .. } => {}
         }
     }
 }
@@ -166,6 +168,10 @@ impl Ctx<'_> {
     pub fn info(&mut self, s: impl Into<String>) {
         *self.message = Some((s.into(), false));
     }
+
+    pub fn fail(&mut self, s: impl Into<String>) {
+        *self.message = Some((s.into(), true));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +194,16 @@ pub enum Action {
     Push(Screen),
     Pop,
     Prompt(Prompt),
+    /// Open the editor to write a comment.
+    Edit(EditIntent),
+    /// Ask a one-key question.
+    Choose(Choice),
+}
+
+/// An editor session waiting for the main loop to run it.
+pub struct EditRequest {
+    pub intent: EditIntent,
+    pub template: String,
 }
 
 pub struct App {
@@ -201,6 +217,10 @@ pub struct App {
     prompt: Option<Prompt>,
     help: bool,
     message: Option<(String, bool)>,
+    choice: Option<Choice>,
+    pending_edit: Option<EditRequest>,
+    /// Text whose post failed, offered again for the same purpose so it isn't lost.
+    draft: Option<(Purpose, String)>,
     started: Instant,
     pub quit: bool,
     pub header: String,
@@ -227,6 +247,9 @@ impl App {
             prompt: None,
             help: false,
             message: None,
+            choice: None,
+            pending_edit: None,
+            draft: None,
             started: Instant::now(),
             quit: false,
             header,
@@ -290,6 +313,16 @@ impl App {
             self.help = false;
             return;
         }
+        if let Some(choice) = self.choice.take() {
+            if let KeyCode::Char(c) = key.code
+                && let Some(op) = choice.answer(c)
+            {
+                self.write(op);
+            } else {
+                self.message = Some(("Cancelled.".into(), false));
+            }
+            return;
+        }
         if self.prompt.is_some() {
             self.prompt_key(key);
             return;
@@ -323,7 +356,42 @@ impl App {
                 self.prompt = Some(p);
                 self.prompt_changed(&initial);
             }
+            Action::Edit(intent) => {
+                let prefill = match &self.draft {
+                    Some((purpose, text)) if *purpose == intent.purpose => text.clone(),
+                    _ => intent.prefill.clone(),
+                };
+                let template = editor::template(&prefill, &intent.context);
+                self.pending_edit = Some(EditRequest { intent, template });
+            }
+            Action::Choose(c) => self.choice = Some(c),
         }
+    }
+
+    /// The editor session the main loop should run now, if any.
+    pub fn take_edit(&mut self) -> Option<EditRequest> {
+        self.pending_edit.take()
+    }
+
+    /// Called by the main loop with what the editor returned.
+    pub fn finish_edit(&mut self, req: EditRequest, result: anyhow::Result<String>) {
+        match result {
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+            Ok(text) => match editor::parse(&text) {
+                None => self.message = Some(("Cancelled (empty message).".into(), false)),
+                Some(body) => {
+                    self.draft = Some((req.intent.purpose.clone(), body.clone()));
+                    self.write(WriteOp::from_edit(req.intent.purpose, body));
+                }
+            },
+        }
+    }
+
+    fn write(&mut self, op: WriteOp) {
+        let Some(state) = &self.pr else { return };
+        self.message = Some(("Saving…".into(), false));
+        self.spawner
+            .write(op, state.pr_id.clone(), state.generation);
     }
 
     fn prompt_key(&mut self, key: KeyEvent) {
@@ -372,6 +440,37 @@ impl App {
     }
 
     pub fn on_msg(&mut self, msg: Msg) {
+        if let Msg::Written {
+            pr_id,
+            generation,
+            result,
+        } = msg
+        {
+            let Some(state) = self
+                .pr
+                .as_ref()
+                .filter(|s| s.pr_id == pr_id && s.generation == generation)
+            else {
+                return;
+            };
+            match result {
+                Ok(done) => {
+                    self.draft = None;
+                    self.message = Some((done.into(), false));
+                    self.spawner
+                        .load_comments(state.repo.clone(), pr_id, generation);
+                }
+                Err(e) => {
+                    let kept = if self.draft.is_some() {
+                        " Your text is kept for the next try."
+                    } else {
+                        ""
+                    };
+                    self.message = Some((format!("Failed: {e:#}.{kept}"), true));
+                }
+            }
+            return;
+        }
         match &msg {
             Msg::Repos { screen, .. } | Msg::PrPage { screen, .. } => {
                 let id = *screen;
@@ -401,6 +500,7 @@ impl App {
                     state.apply(msg);
                 }
             }
+            Msg::Written { .. } => {}
         }
     }
 
@@ -434,7 +534,12 @@ impl App {
 
         self.ctx(|ctx| screen.render(f, body, ctx));
 
-        if let Some(prompt) = &self.prompt {
+        if let Some(choice) = &self.choice {
+            f.render_widget(
+                Paragraph::new(Span::styled(format!(" {}", choice.label()), p.key())),
+                bottom,
+            );
+        } else if let Some(prompt) = &self.prompt {
             let line = Line::from(vec![
                 Span::styled(prompt.label.clone(), p.key()),
                 Span::raw(prompt.input.clone()),
@@ -535,7 +640,7 @@ mod tests {
                 ("n2".to_string(), b"# svc\n".to_vec()),
             ]
             .into(),
-            comments: vec![CommentGroup {
+            comments: std::sync::Mutex::new(vec![CommentGroup {
                 after_commit: Some("s1".into()),
                 location: Some(Location {
                     path: "src/ledger.rs".into(),
@@ -551,7 +656,8 @@ mod tests {
                     deleted: false,
                     reactions: vec![(":thumbsup:".into(), 2)],
                 }],
-            }],
+            }]),
+            ..Default::default()
         }
     }
 
@@ -559,10 +665,18 @@ mod tests {
         repo: Option<&str>,
         pr: Option<&str>,
     ) -> (App, UnboundedReceiver<Msg>, std::path::PathBuf) {
+        app_with(Arc::new(fake()), repo, pr)
+    }
+
+    fn app_with(
+        api: Arc<FakeApi>,
+        repo: Option<&str>,
+        pr: Option<&str>,
+    ) -> (App, UnboundedReceiver<Msg>, std::path::PathBuf) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let hl = Highlighter::new(crate::highlight::DEFAULT_THEME).ok();
         let spawner = Spawner {
-            api: Arc::new(fake()),
+            api,
             tx,
             highlighter: Arc::new(hl),
         };
@@ -595,7 +709,10 @@ mod tests {
                 app.on_msg(m);
             }
         }
-        while let Ok(m) = rx.try_recv() {
+        // Then keep going until things go quiet (writes trigger comment reloads).
+        while let Ok(Some(m)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
             app.on_msg(m);
         }
         screen(app);
@@ -724,6 +841,203 @@ mod tests {
         press(&mut app, "/nomatch\n");
         let s = screen(&mut app);
         assert!(s.contains("Not found: nomatch"), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    use crate::api::fake::Call;
+
+    /// Opens PR 7 in the pager with the cursor on the first match of `find`.
+    async fn pager_at(
+        find: &str,
+    ) -> (
+        App,
+        UnboundedReceiver<Msg>,
+        std::path::PathBuf,
+        Arc<FakeApi>,
+    ) {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = app_with(api.clone(), Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "\n");
+        screen(&mut app);
+        press(&mut app, &format!("/{find}\n"));
+        screen(&mut app);
+        (app, rx, dir, api)
+    }
+
+    fn calls(api: &FakeApi) -> Vec<Call> {
+        api.calls.lock().unwrap().clone()
+    }
+
+    /// Answers the pending editor session as if the user typed `text` above the scissors.
+    fn type_in_editor(app: &mut App, text: &str) {
+        let req = app.take_edit().expect("editor should open");
+        let saved = format!("{text}{}", req.template);
+        app.finish_edit(req, Ok(saved));
+    }
+
+    #[tokio::test]
+    async fn inline_comment_on_added_line() {
+        let (mut app, mut rx, dir, api) = pager_at("if seen").await;
+        press(&mut app, "c");
+        let req = app.take_edit().expect("editor should open");
+        assert!(
+            req.template.contains("src/ledger.rs line 2 (new version)"),
+            "{}",
+            req.template
+        );
+        assert!(
+            req.template.contains("# >         2 +     if seen() {"),
+            "{}",
+            req.template
+        );
+        let saved = format!("Looks **good**{}", req.template);
+        app.finish_edit(req, Ok(saved));
+        settle(&mut app, &mut rx).await;
+        let Call::Post(target, text) = &calls(&api)[0] else {
+            panic!("{:?}", calls(&api))
+        };
+        assert_eq!(text, "Looks **good**");
+        assert_eq!(
+            target.location,
+            Some(Location {
+                path: "src/ledger.rs".into(),
+                line: 2,
+                side: Side::After
+            })
+        );
+        assert_eq!(
+            (target.before_commit.as_str(), target.after_commit.as_str()),
+            ("d1", "s1")
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("Looks **good**"), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn inline_comment_on_deleted_line_uses_old_side() {
+        let (mut app, mut rx, dir, api) = pager_at("push();").await;
+        // First match is the deleted "    push();" line (old line 2).
+        press(&mut app, "c");
+        type_in_editor(&mut app, "why?");
+        settle(&mut app, &mut rx).await;
+        let Call::Post(target, _) = &calls(&api)[0] else {
+            panic!()
+        };
+        assert_eq!(
+            target.location,
+            Some(Location {
+                path: "src/ledger.rs".into(),
+                line: 2,
+                side: Side::Before
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reply_edit_delete_react() {
+        let (mut app, mut rx, dir, api) = pager_at("BTreeSet").await;
+        press(&mut app, "r");
+        let req = app.take_edit().unwrap();
+        assert!(req.template.contains("bob wrote"), "{}", req.template);
+        app.finish_edit(req, Ok("HashSet is fine".into()));
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            calls(&api)[0],
+            Call::Reply("c1".into(), "HashSet is fine".into())
+        );
+        assert!(screen(&mut app).contains("HashSet is fine"));
+
+        // The cursor stays on bob's comment across the reload.
+        press(&mut app, "e");
+        let req = app.take_edit().unwrap();
+        assert!(
+            req.template.starts_with("Should this be a BTreeSet?"),
+            "{}",
+            req.template
+        );
+        let edited = req.template.replace("BTreeSet?", "BTreeSet??");
+        app.finish_edit(req, Ok(edited));
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            calls(&api)[1],
+            Call::Update("c1".into(), "Should this be a BTreeSet??".into())
+        );
+
+        press(&mut app, "+");
+        assert!(
+            screen(&mut app).contains("React: 1"),
+            "{}",
+            screen(&mut app)
+        );
+        press(&mut app, "8");
+        settle(&mut app, &mut rx).await;
+        assert_eq!(calls(&api)[2], Call::React("c1".into(), ":eyes:".into()));
+
+        press(&mut app, "d");
+        assert!(screen(&mut app).contains("Delete this comment by bob? (y/N)"));
+        press(&mut app, "n");
+        assert!(screen(&mut app).contains("Cancelled."));
+        press(&mut app, "d");
+        press(&mut app, "y");
+        settle(&mut app, &mut rx).await;
+        assert_eq!(calls(&api)[3], Call::Delete("c1".into()));
+        assert!(screen(&mut app).contains("(deleted)"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn empty_message_cancels_and_failed_post_keeps_draft() {
+        let (mut app, mut rx, dir, api) = pager_at("if seen").await;
+        press(&mut app, "c");
+        type_in_editor(&mut app, "");
+        assert!(screen(&mut app).contains("Cancelled (empty message)."));
+        assert!(calls(&api).is_empty());
+
+        *api.fail_writes.lock().unwrap() = Some("AccessDenied".into());
+        press(&mut app, "c");
+        type_in_editor(&mut app, "my precious words");
+        settle(&mut app, &mut rx).await;
+        let s = screen(&mut app);
+        assert!(
+            s.contains("Failed: AccessDenied") && s.contains("kept"),
+            "{s}"
+        );
+
+        *api.fail_writes.lock().unwrap() = None;
+        press(&mut app, "c");
+        let req = app.take_edit().unwrap();
+        assert!(
+            req.template.starts_with("my precious words"),
+            "{}",
+            req.template
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn general_comment_from_overview_and_comment_targets() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = app_with(api.clone(), Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "r");
+        assert!(screen(&mut app).contains("Move the cursor onto a comment first."));
+        press(&mut app, "C");
+        type_in_editor(&mut app, "LGTM");
+        settle(&mut app, &mut rx).await;
+        let Call::Post(target, text) = &calls(&api)[0] else {
+            panic!()
+        };
+        assert_eq!((target.location.clone(), text.as_str()), (None, "LGTM"));
+        let s = screen(&mut app);
+        assert!(s.contains("Discussion (1)") && s.contains("LGTM"), "{s}");
+        // The new comment is selectable: reply to it.
+        press(&mut app, "G");
+        press(&mut app, "r");
+        let req = app.take_edit().unwrap();
+        assert!(req.template.contains("me wrote"), "{}", req.template);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

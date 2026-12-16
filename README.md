@@ -41,15 +41,26 @@ Press `?` on any screen for its keys. The basics:
 | `o` / `Enter` | fold or unfold a comment thread, show hidden lines |
 | `/` `n` `N` | search |
 | `$` | reload |
+| `c` | comment on the diff line (in the overview: on the PR) |
+| `C` | comment on the PR |
+| `r` `e` `d` | reply to / edit / delete the comment under the cursor |
+| `+` | react (then `1`–`8`) |
+
+Comments are written in `$VISUAL` or `$EDITOR` (falling back to `vi`). Write above the
+`>8` scissors line; everything below it is context and is ignored. Save an empty message
+to cancel.
 
 Viewed marks are saved in `~/.local/state/rcc/viewed.json` and clear themselves when a
 file changes.
 
 ## IAM permissions
 
-Read-only review needs `codecommit:ListRepositories`, `ListPullRequests`,
-`GetPullRequest`, `GetDifferences`, `GetBlob`, `GetCommentsForPullRequest`,
+Reading needs `codecommit:ListRepositories`, `ListPullRequests`, `GetPullRequest`,
+`GetDifferences`, `GetBlob`, `GetCommentsForPullRequest`,
 `GetPullRequestApprovalStates` and `EvaluatePullRequestApprovalRules`.
+
+Commenting also needs `PostCommentForPullRequest`, `PostCommentReply`, `UpdateComment`,
+`DeleteCommentContent` and `PutCommentReaction`.
 
 ## Building
 

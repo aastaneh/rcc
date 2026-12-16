@@ -6,6 +6,7 @@ use super::{
     pager::{self, PagerScreen},
 };
 use crate::app::{Action, Ctx, PrState, PromptKind};
+use crate::compose;
 use crate::model::PrStatus;
 use crate::tasks::ScreenId;
 use crate::threads::Thread;
@@ -26,6 +27,12 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     ("Tab", "jump to the next unviewed file"),
     ("v", "toggle viewed on the file under the cursor"),
+    ("", "Comments (written in $VISUAL / $EDITOR)"),
+    ("c C", "comment on the whole PR"),
+    ("r", "reply to the comment under the cursor"),
+    ("e", "edit the comment under the cursor (yours only)"),
+    ("d", "delete the comment under the cursor (yours only)"),
+    ("+", "react to the comment under the cursor"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +40,8 @@ enum Target {
     None,
     All,
     File(usize),
+    /// (thread index, comment index within the thread)
+    Comment(usize, usize),
 }
 
 pub struct OverviewScreen {
@@ -77,7 +86,7 @@ impl OverviewScreen {
             match target {
                 Target::All => return Action::Push(Screen::Pager(PagerScreen::new(None))),
                 Target::File(i) => return Action::Push(Screen::Pager(PagerScreen::new(Some(i)))),
-                Target::None => {}
+                Target::None | Target::Comment(..) => {}
             }
         } else if key.code == KeyCode::Char('v') {
             if let Target::File(i) = target {
@@ -106,6 +115,11 @@ impl OverviewScreen {
             match next {
                 Some((row, _)) => self.cursor = *row,
                 None => ctx.info("All files viewed."),
+            }
+        } else if let KeyCode::Char(c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+')) = key.code {
+            match comment_key(c, target, state) {
+                Ok(action) => return action,
+                Err(e) => ctx.fail(e),
             }
         } else if ui::is_refresh(&key) {
             let (repo, id) = (state.repo.clone(), state.pr_id.clone());
@@ -144,7 +158,8 @@ impl OverviewScreen {
             ("Enter", "diff"),
             ("Tab", "next unviewed"),
             ("v", "viewed"),
-            ("$", "reload"),
+            ("c", "comment"),
+            ("r", "reply"),
             ("?", "help"),
             ("q", "back"),
         ]
@@ -195,6 +210,26 @@ impl OverviewScreen {
             .collect();
         f.render_widget(Paragraph::new(shown), body);
     }
+}
+
+fn comment_key(c: char, target: Target, state: &PrState) -> Result<Action, String> {
+    if matches!(c, 'c' | 'C') {
+        return Ok(Action::Edit(compose::general_comment(state)?));
+    }
+    let Target::Comment(t, i) = target else {
+        return Err("Move the cursor onto a comment first.".into());
+    };
+    let thread = state
+        .threads
+        .as_ref()
+        .and_then(|th| th.get(t))
+        .ok_or("No such comment.")?;
+    Ok(match c {
+        'r' => Action::Edit(compose::reply(state, thread, i)),
+        'e' => Action::Edit(compose::edit(state, &thread.items[i])?),
+        'd' => Action::Choose(compose::delete(&thread.items[i])?),
+        _ => Action::Choose(compose::react(&thread.items[i])),
+    })
 }
 
 fn header_lines(state: &PrState, p: Palette) -> Vec<Line<'static>> {
@@ -356,10 +391,15 @@ fn build(
             .flatten()
             .map(|b| b.path.as_str())
             .collect();
-        let general: Vec<&Thread> = threads.iter().filter(|t| t.location.is_none()).collect();
-        let stray: Vec<&Thread> = threads
+        let general: Vec<(usize, &Thread)> = threads
             .iter()
-            .filter(|t| {
+            .enumerate()
+            .filter(|(_, t)| t.location.is_none())
+            .collect();
+        let stray: Vec<(usize, &Thread)> = threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
                 t.location
                     .as_ref()
                     .is_some_and(|l| t.outdated || !paths.contains(&l.path.as_str()))
@@ -375,9 +415,9 @@ fn build(
                 Target::None,
             ));
         }
-        for t in general {
-            for l in pager::thread_lines(t, width, 3, false, p) {
-                out.push((l, Target::None));
+        for (ti, t) in general {
+            for (l, i) in pager::thread_lines(t, width, 3, p) {
+                out.push((l, Target::Comment(ti, i)));
             }
         }
         if !stray.is_empty() {
@@ -389,14 +429,14 @@ fn build(
                 ),
                 Target::None,
             ));
-            for t in stray {
+            for (ti, t) in stray {
                 let loc = t.location.as_ref().unwrap();
                 out.push((
                     Line::styled(format!("   {}:{}", loc.path, loc.line), p.dim()),
                     Target::None,
                 ));
-                for l in pager::thread_lines(t, width, 3, false, p) {
-                    out.push((l, Target::None));
+                for (l, i) in pager::thread_lines(t, width, 3, p) {
+                    out.push((l, Target::Comment(ti, i)));
                 }
             }
         }

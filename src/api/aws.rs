@@ -305,4 +305,72 @@ impl Api for AwsApi {
             not_satisfied: e.approval_rules_not_satisfied().to_vec(),
         })
     }
+
+    async fn post_comment(&self, target: &CommentTarget, content: &str) -> Result<()> {
+        let location = target.location.as_ref().map(|l| {
+            cc::types::Location::builder()
+                .file_path(&l.path)
+                .file_position(l.line as i64)
+                .relative_file_version(match l.side {
+                    Side::Before => cc::types::RelativeFileVersionEnum::Before,
+                    Side::After => cc::types::RelativeFileVersionEnum::After,
+                })
+                .build()
+        });
+        self.client
+            .post_comment_for_pull_request()
+            .pull_request_id(&target.pr_id)
+            .repository_name(&target.repo)
+            .before_commit_id(&target.before_commit)
+            .after_commit_id(&target.after_commit)
+            .set_location(location)
+            .content(content)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn post_reply(&self, in_reply_to: &str, content: &str) -> Result<()> {
+        self.client
+            .post_comment_reply()
+            .in_reply_to(in_reply_to)
+            .content(content)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn update_comment(&self, comment_id: &str, content: &str) -> Result<()> {
+        self.client
+            .update_comment()
+            .comment_id(comment_id)
+            .content(content)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn delete_comment(&self, comment_id: &str) -> Result<()> {
+        self.client
+            .delete_comment_content()
+            .comment_id(comment_id)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn put_reaction(&self, comment_id: &str, reaction: &str) -> Result<()> {
+        self.client
+            .put_comment_reaction()
+            .comment_id(comment_id)
+            .reaction_value(reaction)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
 }

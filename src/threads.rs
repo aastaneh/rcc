@@ -81,7 +81,7 @@ pub fn reaction_emoji(code: &str) -> &str {
     match code {
         ":thumbsup:" | ":+1:" => "👍",
         ":thumbsdown:" | ":-1:" => "👎",
-        ":smile:" | ":laughing:" => "😄",
+        ":smile:" | ":laugh:" | ":laughing:" => "😄",
         ":hooray:" | ":tada:" => "🎉",
         ":confused:" => "😕",
         ":heart:" => "❤️",

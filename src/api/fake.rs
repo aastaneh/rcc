@@ -1,10 +1,21 @@
-//! In-memory CodeCommit for tests.
+//! In-memory CodeCommit for tests. Write calls are recorded and applied to the data.
 
 use super::Api;
 use crate::model::*;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use chrono::Utc;
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Post(CommentTarget, String),
+    Reply(String, String),
+    Update(String, String),
+    Delete(String),
+    React(String, String),
+}
 
 #[derive(Default)]
 pub struct FakeApi {
@@ -12,7 +23,44 @@ pub struct FakeApi {
     pub prs: Vec<PullRequest>,
     pub files: Vec<FileChange>,
     pub blobs: HashMap<String, Vec<u8>>,
-    pub comments: Vec<CommentGroup>,
+    pub comments: Mutex<Vec<CommentGroup>>,
+    pub calls: Mutex<Vec<Call>>,
+    /// When set, write calls fail with this message.
+    pub fail_writes: Mutex<Option<String>>,
+}
+
+impl FakeApi {
+    fn record(&self, call: Call) -> Result<()> {
+        if let Some(e) = self.fail_writes.lock().unwrap().clone() {
+            bail!(e);
+        }
+        self.calls.lock().unwrap().push(call);
+        Ok(())
+    }
+
+    fn new_comment(&self, content: &str, in_reply_to: Option<&str>) -> Comment {
+        let n = self.calls.lock().unwrap().len();
+        Comment {
+            id: format!("new{n}"),
+            author: "me".into(),
+            content: content.into(),
+            created: Utc::now(),
+            in_reply_to: in_reply_to.map(String::from),
+            deleted: false,
+            reactions: vec![],
+        }
+    }
+
+    fn with_comment(&self, id: &str, f: impl FnOnce(&mut Comment)) -> Result<()> {
+        let mut groups = self.comments.lock().unwrap();
+        let c = groups
+            .iter_mut()
+            .flat_map(|g| g.comments.iter_mut())
+            .find(|c| c.id == id)
+            .ok_or_else(|| anyhow!("no comment {id}"))?;
+        f(c);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -52,7 +100,7 @@ impl Api for FakeApi {
             .ok_or_else(|| anyhow!("no blob {blob_id}"))
     }
     async fn get_comments(&self, _: &str, _: &str) -> Result<Vec<CommentGroup>> {
-        Ok(self.comments.clone())
+        Ok(self.comments.lock().unwrap().clone())
     }
     async fn get_approvals(&self, _: &str, _: &str) -> Result<Vec<Approval>> {
         Ok(vec![Approval {
@@ -67,5 +115,42 @@ impl Api for FakeApi {
             satisfied: vec![],
             not_satisfied: vec!["2-reviewers".into()],
         })
+    }
+
+    async fn post_comment(&self, target: &CommentTarget, content: &str) -> Result<()> {
+        self.record(Call::Post(target.clone(), content.into()))?;
+        let c = self.new_comment(content, None);
+        self.comments.lock().unwrap().push(CommentGroup {
+            after_commit: Some(target.after_commit.clone()),
+            location: target.location.clone(),
+            comments: vec![c],
+        });
+        Ok(())
+    }
+    async fn post_reply(&self, in_reply_to: &str, content: &str) -> Result<()> {
+        self.record(Call::Reply(in_reply_to.into(), content.into()))?;
+        let c = self.new_comment(content, Some(in_reply_to));
+        let mut groups = self.comments.lock().unwrap();
+        let g = groups
+            .iter_mut()
+            .find(|g| g.comments.iter().any(|x| x.id == in_reply_to))
+            .ok_or_else(|| anyhow!("no comment {in_reply_to}"))?;
+        g.comments.push(c);
+        Ok(())
+    }
+    async fn update_comment(&self, id: &str, content: &str) -> Result<()> {
+        self.record(Call::Update(id.into(), content.into()))?;
+        self.with_comment(id, |c| c.content = content.into())
+    }
+    async fn delete_comment(&self, id: &str) -> Result<()> {
+        self.record(Call::Delete(id.into()))?;
+        self.with_comment(id, |c| {
+            c.deleted = true;
+            c.content.clear();
+        })
+    }
+    async fn put_reaction(&self, id: &str, reaction: &str) -> Result<()> {
+        self.record(Call::React(id.into(), reaction.into()))?;
+        self.with_comment(id, |c| c.reactions = vec![(reaction.into(), 1)])
     }
 }

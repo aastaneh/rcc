@@ -131,6 +131,16 @@ pub struct CommentGroup {
     pub comments: Vec<Comment>,
 }
 
+/// Where a new comment goes: the PR, its commits, and optionally a file line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentTarget {
+    pub pr_id: String,
+    pub repo: String,
+    pub before_commit: String,
+    pub after_commit: String,
+    pub location: Option<Location>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Approval {
     pub user: String,

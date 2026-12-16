@@ -2,8 +2,11 @@
 
 mod api;
 mod app;
+mod compose;
 mod diff;
+mod editor;
 mod highlight;
+mod input;
 mod model;
 mod screens;
 mod tasks;
@@ -14,8 +17,6 @@ mod viewed;
 use anyhow::Result;
 use app::App;
 use clap::{CommandFactory, Parser};
-use futures::StreamExt;
-use ratatui::crossterm::event::EventStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,13 +101,13 @@ async fn main() -> Result<()> {
     );
 
     let mut terminal = ratatui::init();
-    let mut events = EventStream::new();
+    let mut input = input::Input::start();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let result: Result<()> = async {
         loop {
             terminal.draw(|f| app.render(f))?;
             tokio::select! {
-                ev = events.next() => match ev {
+                ev = input.events.recv() => match ev {
                     Some(Ok(ev)) => app.on_event(ev),
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
@@ -122,6 +123,18 @@ async fn main() -> Result<()> {
             }
             if app.quit {
                 break;
+            }
+            if let Some(req) = app.take_edit() {
+                // Hand the terminal to the editor: stop reading keys, leave raw mode.
+                input.pause();
+                ratatui::restore();
+                let result = tokio::task::block_in_place(|| editor::edit(&req.template));
+                // A fresh Terminal has an empty buffer, so the next draw repaints
+                // everything. (terminal.clear() would query the cursor position, which
+                // times out here.)
+                terminal = ratatui::init();
+                input.resume();
+                app.finish_edit(req, result);
             }
         }
         Ok(())
