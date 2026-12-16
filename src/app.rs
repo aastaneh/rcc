@@ -568,6 +568,8 @@ impl App {
                             }
                         }
                         Reload::Everything => {
+                            // The PR's status changed, so the PR list is out of date too.
+                            self.stack.iter_mut().for_each(Screen::mark_stale);
                             let repo = state.repo.clone();
                             self.ctx(|ctx| ctx.open_pr(&repo, &pr_id));
                         }
@@ -1364,6 +1366,14 @@ mod tests {
         assert_eq!(calls(&api), vec![Call::Close]);
         press(&mut app, "q");
         assert!(screen(&mut app).contains("· closed ·"));
+        // Back on the PR list, it reloads: the closed PR is gone from "open".
+        press(&mut app, "q");
+        settle(&mut app, &mut rx).await;
+        let s = screen(&mut app);
+        assert!(
+            s.contains("No pull requests match.") && !s.contains("Add idempotency"),
+            "{s}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

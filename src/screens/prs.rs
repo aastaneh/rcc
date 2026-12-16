@@ -113,6 +113,10 @@ pub struct PrsScreen {
     generation: u64,
     fetching: bool,
     started: bool,
+    /// Set when a PR was merged or closed elsewhere: reload on return.
+    stale: bool,
+    /// After a refresh: the PR id and row the cursor was on, to put it back.
+    reselect: Option<(String, usize)>,
     error: Option<String>,
     state: TableState,
     page: usize,
@@ -130,6 +134,8 @@ impl PrsScreen {
             generation: 0,
             fetching: false,
             started: false,
+            stale: false,
+            reselect: None,
             error: None,
             state: TableState::default().with_selected(Some(0)),
             page: 10,
@@ -139,6 +145,36 @@ impl PrsScreen {
     pub fn activate(&mut self, ctx: &mut Ctx) {
         if !self.started {
             self.reload(ctx.spawner);
+        } else if self.stale {
+            self.refresh(ctx.spawner);
+        }
+    }
+
+    /// The list is out of date (a PR was merged or closed); reload when shown again.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Reloads, keeping the cursor on the same PR if it's still listed.
+    fn refresh(&mut self, spawner: &Spawner) {
+        let row = self.state.selected().unwrap_or(0);
+        self.reselect = self.visible().get(row).map(|p| (p.id.clone(), row));
+        self.reload(spawner);
+    }
+
+    /// Puts the cursor back after a refresh, once the PR shows up or loading ends.
+    fn restore_selection(&mut self) {
+        let Some((id, row)) = self.reselect.clone() else {
+            return;
+        };
+        let visible = self.visible();
+        if let Some(i) = visible.iter().position(|p| p.id == id) {
+            self.state.select(Some(i));
+            self.reselect = None;
+        } else if !self.fetching {
+            self.state
+                .select(Some(row.min(visible.len().saturating_sub(1))));
+            self.reselect = None;
         }
     }
 
@@ -148,6 +184,7 @@ impl PrsScreen {
 
     fn reload(&mut self, spawner: &Spawner) {
         self.started = true;
+        self.stale = false;
         self.generation += 1;
         self.prs.clear();
         self.next_token = None;
@@ -208,6 +245,7 @@ impl PrsScreen {
                 self.prs.extend(prs);
                 self.next_token = next;
                 self.maybe_fetch_more(spawner);
+                self.restore_selection();
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -236,7 +274,7 @@ impl PrsScreen {
             self.sort = self.sort.next();
             self.state.select(Some(0));
         } else if ui::is_refresh(&key) {
-            self.reload(ctx.spawner);
+            self.refresh(ctx.spawner);
         } else if ui::is_back(&key) {
             return Action::Pop;
         }

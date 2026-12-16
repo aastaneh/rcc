@@ -89,6 +89,12 @@ impl Screen {
             },
         }
     }
+    /// Tells list screens their data changed underneath them.
+    pub fn mark_stale(&mut self) {
+        if let Screen::Prs(s) = self {
+            s.mark_stale();
+        }
+    }
     pub fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
         each!(self, s => s.on_key(key, ctx))
     }
