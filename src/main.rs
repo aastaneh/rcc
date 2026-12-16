@@ -3,11 +3,14 @@
 mod api;
 mod app;
 mod compose;
+mod config;
 mod diff;
 mod editor;
+mod external;
 mod highlight;
 mod input;
 mod model;
+mod patch;
 mod screens;
 mod tasks;
 mod threads;
@@ -33,12 +36,15 @@ struct Cli {
     /// AWS region (defaults to AWS_REGION or the profile's region)
     #[arg(long)]
     region: Option<String>,
-    /// Unchanged lines shown around each change (z toggles full files)
-    #[arg(short = 'U', long = "context", default_value_t = 3, value_name = "N")]
-    context: usize,
-    /// Syntax highlighting theme
-    #[arg(long, default_value = highlight::DEFAULT_THEME)]
-    theme: String,
+    /// Unchanged lines shown around each change (z toggles full files) [default: 3]
+    #[arg(short = 'U', long = "context", value_name = "N")]
+    context: Option<usize>,
+    /// Syntax highlighting theme [default: base16-ocean.dark]
+    #[arg(long)]
+    theme: Option<String>,
+    /// Start the diff pager side by side (s toggles)
+    #[arg(long)]
+    split: bool,
     /// List available themes and exit
     #[arg(long)]
     list_themes: bool,
@@ -48,9 +54,13 @@ struct Cli {
     /// Print a shell completion script and exit
     #[arg(long, value_name = "SHELL")]
     completions: Option<clap_complete::Shell>,
+    /// Print an example config file and exit
+    #[arg(long)]
+    print_config: bool,
 }
 
-const AFTER_HELP: &str = "Press ? inside rcc for keybindings. Set NO_COLOR to turn colors off.";
+const AFTER_HELP: &str = "Press ? inside rcc for keybindings. Set NO_COLOR to turn colors off.
+Defaults can be set in ~/.config/rcc/config.toml (see --print-config); flags override them.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -65,21 +75,36 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if cli.print_config {
+        print!("{}", config::EXAMPLE);
+        return Ok(());
+    }
     if cli.pr.is_some() && cli.repo.is_none() {
         anyhow::bail!("a PR id needs a repository: rcc <repo> <pr>");
     }
-
-    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    let highlighter = if cli.no_highlight || !color {
-        None
-    } else {
-        Some(highlight::Highlighter::new(&cli.theme).map_err(anyhow::Error::msg)?)
+    let config = config::Config::load()?;
+    let profile = cli.profile.clone().or(config.profile.clone());
+    let region = cli.region.clone().or(config.region.clone());
+    let theme = cli
+        .theme
+        .clone()
+        .or(config.theme.clone())
+        .unwrap_or_else(|| highlight::DEFAULT_THEME.into());
+    let settings = app::Settings {
+        context_lines: cli.context.or(config.context).unwrap_or(3),
+        split: cli.split || config.split.unwrap_or(false),
+        wait_after_pipe: config.wait_after_pipe.unwrap_or(true),
     };
 
-    let api = api::AwsApi::new(cli.profile.as_deref(), cli.region.as_deref()).await;
-    let profile = cli
-        .profile
-        .clone()
+    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let highlighter = if cli.no_highlight || config.highlight == Some(false) || !color {
+        None
+    } else {
+        Some(highlight::Highlighter::new(&theme).map_err(anyhow::Error::msg)?)
+    };
+
+    let api = api::AwsApi::new(profile.as_deref(), region.as_deref()).await;
+    let profile = profile
         .or_else(|| std::env::var("AWS_PROFILE").ok())
         .unwrap_or_else(|| "default".into());
     let header = format!("{profile}@{}", api.region());
@@ -94,7 +119,7 @@ async fn main() -> Result<()> {
         spawner,
         viewed::ViewedStore::load(),
         ui::Palette { color },
-        cli.context,
+        settings,
         header,
         cli.repo,
         cli.pr,
@@ -135,6 +160,15 @@ async fn main() -> Result<()> {
                 terminal = ratatui::init();
                 input.resume();
                 app.finish_edit(req, result);
+            }
+            if let Some(run) = app.take_run() {
+                input.pause();
+                ratatui::restore();
+                let wait = app.wait_after_pipe();
+                let result = tokio::task::block_in_place(|| external::run(&run, wait));
+                terminal = ratatui::init();
+                input.resume();
+                app.finish_run(result);
             }
         }
         Ok(())

@@ -4,7 +4,9 @@
 use crate::app::{Action, Ctx, FileEntry, PrState, Prompt, PromptKind};
 use crate::compose;
 use crate::diff::{DiffLine, FileDiff, LineKind};
+use crate::external::Run;
 use crate::model::Side;
+use crate::patch;
 use crate::tasks::{Scope, ScreenId};
 use crate::threads::{AUTO_FOLD_AT, Thread, ThreadItem, reaction_badges};
 use crate::ui::{self, Palette};
@@ -25,6 +27,14 @@ pub const HELP: &[(&str, &str)] = &[
     ("Tab", "mark this file viewed, go to the next unviewed one"),
     ("v", "toggle viewed on this file"),
     ("z", "toggle full files / context only"),
+    (
+        "s",
+        "toggle side-by-side (needs 120 columns); c comments on the right side",
+    ),
+    (
+        "|",
+        "pipe this view's diff to a command (e.g. delta, vim -R -, wl-copy)",
+    ),
     (
         "Enter",
         "show hidden lines; fold or unfold a comment thread",
@@ -51,6 +61,8 @@ pub enum RowKind {
     Line {
         idx: usize,
         line: DiffLine,
+        /// Side by side: the removed line shown to the left of this added one.
+        pair: Option<usize>,
     },
     Hidden {
         start: usize,
@@ -140,7 +152,11 @@ pub struct PagerScreen {
     start_file: Option<usize>,
     placed: bool,
     rows: Vec<Row>,
-    built: Option<(u64, usize, bool)>,
+    built: Option<(u64, usize, bool, bool)>,
+    /// Side-by-side, once the user has toggled it; until then the configured default.
+    split: Option<bool>,
+    /// The last command given to `|`, offered again.
+    last_pipe: String,
     cursor: usize,
     scroll: usize,
     page: usize,
@@ -155,6 +171,8 @@ pub struct PagerScreen {
     pin_top: bool,
     /// Cursor at the last draw; the scroll margin only applies when it has moved.
     drawn_cursor: usize,
+    /// Width at the last draw.
+    width: usize,
 }
 
 impl PagerScreen {
@@ -171,6 +189,8 @@ impl PagerScreen {
             placed: false,
             rows: vec![],
             built: None,
+            split: None,
+            last_pipe: String::new(),
             cursor: 0,
             scroll: 0,
             page: 10,
@@ -182,6 +202,7 @@ impl PagerScreen {
             pending: None,
             pin_top: false,
             drawn_cursor: usize::MAX,
+            width: 0,
         }
     }
 
@@ -203,7 +224,9 @@ impl PagerScreen {
 
     fn find_anchor(&self, a: &Anchor) -> Option<usize> {
         let exact = self.rows.iter().position(|r| match (a, &r.kind) {
-            (Anchor::Line(f, i), RowKind::Line { idx, .. }) => r.file == *f && idx == i,
+            (Anchor::Line(f, i), RowKind::Line { idx, pair, .. }) => {
+                r.file == *f && (idx == i || *pair == Some(*i))
+            }
             (Anchor::Line(f, i), RowKind::Hidden { start, len }) => {
                 r.file == *f && (*start..start + len).contains(i)
             }
@@ -236,8 +259,8 @@ impl PagerScreen {
         self.built = None;
     }
 
-    fn rebuild_if_needed(&mut self, state: &PrState, width: usize, context: usize) {
-        let key = (state.version, width, self.full);
+    fn rebuild_if_needed(&mut self, state: &PrState, width: usize, context: usize, split: bool) {
+        let key = (state.version, width, self.full, split);
         if self.built == Some(key) {
             return;
         }
@@ -258,6 +281,7 @@ impl PagerScreen {
             &is_folded,
             &self.expanded,
             width.saturating_sub(gutter_width(&view)),
+            split,
         );
         self.built = Some(key);
 
@@ -279,6 +303,11 @@ impl PagerScreen {
             }
         }
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Side by side right now: wanted, and the window is wide enough.
+    fn is_split(&self, default: bool) -> bool {
+        self.split.unwrap_or(default) && self.width >= MIN_SPLIT_WIDTH
     }
 
     fn jump(&mut self, forward: bool, pred: impl Fn(&[Row], usize) -> bool) -> bool {
@@ -486,9 +515,31 @@ impl PagerScreen {
                 let msg = if self.full {
                     "Showing full files.".to_string()
                 } else {
-                    format!("Showing {} lines of context.", ctx.context_lines)
+                    format!("Showing {} lines of context.", ctx.settings.context_lines)
                 };
                 ctx.info(msg);
+            }
+            KeyCode::Char('s') => {
+                let on = !self.split.unwrap_or(ctx.settings.split);
+                self.split = Some(on);
+                self.invalidate();
+                if !on {
+                    ctx.info("Unified view.");
+                } else if self.width < MIN_SPLIT_WIDTH {
+                    ctx.info(format!(
+                        "Side by side needs {MIN_SPLIT_WIDTH} columns (this is {}); it starts when the window is wider.",
+                        self.width
+                    ));
+                } else {
+                    ctx.info("Side by side.");
+                }
+            }
+            KeyCode::Char('|') => {
+                return Action::Prompt(Prompt {
+                    kind: PromptKind::Pipe,
+                    label: "Pipe diff to: ".into(),
+                    input: self.last_pipe.clone(),
+                });
             }
             KeyCode::Char('o') => {
                 self.toggle_fold(state);
@@ -534,7 +585,23 @@ impl PagerScreen {
         Action::None
     }
 
-    pub fn on_prompt(&mut self, _: PromptKind, text: Option<String>, ctx: &mut Ctx) -> Action {
+    pub fn on_prompt(&mut self, kind: PromptKind, text: Option<String>, ctx: &mut Ctx) -> Action {
+        if kind == PromptKind::Pipe {
+            let Some(cmd) = text.filter(|t| !t.trim().is_empty()) else {
+                return Action::None;
+            };
+            self.last_pipe = cmd.clone();
+            let Some(state) = ctx.pr.as_ref() else {
+                return Action::None;
+            };
+            return match pipe_input(&View::new(state, &self.scope), ctx.settings.context_lines) {
+                Ok(input) => Action::Run(Run::Pipe { cmd, input }),
+                Err(e) => {
+                    ctx.fail(e);
+                    Action::None
+                }
+            };
+        }
         if let Some(t) = text {
             self.search = Some(t);
             let err = ctx
@@ -556,7 +623,10 @@ impl PagerScreen {
             Some(p) => format!("#{} {}", p.id, p.title),
             None => format!("#{}", state.pr_id),
         };
-        let mode = if self.full { "full" } else { "context" };
+        let mut mode = if self.full { "full" } else { "context" }.to_string();
+        if self.built.is_some_and(|b| b.3) {
+            mode.push_str(" · split");
+        }
         let view = View::new(state, &self.scope);
         let scope = match &self.scope {
             None => String::new(),
@@ -589,6 +659,7 @@ impl PagerScreen {
             ("]c", "next change"),
             ("]f", "next file"),
             ("Tab", "viewed+next"),
+            ("s", "split"),
             ("z", "context"),
             ("/", "search"),
             ("c", "comment"),
@@ -603,7 +674,9 @@ impl PagerScreen {
         let Some(state) = ctx.pr.as_ref() else { return };
         let width = area.width as usize;
         self.page = area.height as usize;
-        self.rebuild_if_needed(state, width, ctx.context_lines);
+        self.width = width;
+        let split = self.is_split(ctx.settings.split);
+        self.rebuild_if_needed(state, width, ctx.settings.context_lines, split);
         if std::mem::take(&mut self.pin_top) {
             self.scroll = self.cursor;
         } else if self.cursor != self.drawn_cursor {
@@ -621,6 +694,7 @@ impl PagerScreen {
                     &view,
                     ctx.viewed,
                     &self.rows[i],
+                    split,
                     i == self.cursor,
                     width,
                     gutter,
@@ -701,6 +775,7 @@ pub fn build_rows(
     is_folded: &dyn Fn(usize, &Thread) -> bool,
     expanded: &HashSet<(usize, usize)>,
     text_width: usize,
+    split: bool,
 ) -> Vec<Row> {
     let Some(files) = v.files else {
         return vec![];
@@ -822,14 +897,7 @@ pub fn build_rows(
                 if expanded.contains(&(fi, start)) {
                     for j in start..i {
                         push_line(
-                            &mut rows,
-                            fi,
-                            j,
-                            diff.lines[j],
-                            &anchors[j],
-                            threads,
-                            is_folded,
-                            text_width,
+                            &mut rows, fi, j, diff, split, &anchors, threads, is_folded, text_width,
                         );
                     }
                 } else {
@@ -844,14 +912,7 @@ pub fn build_rows(
                 continue;
             }
             push_line(
-                &mut rows,
-                fi,
-                i,
-                diff.lines[i],
-                &anchors[i],
-                threads,
-                is_folded,
-                text_width,
+                &mut rows, fi, i, diff, split, &anchors, threads, is_folded, text_width,
             );
             i += 1;
         }
@@ -887,19 +948,45 @@ fn push_line(
     rows: &mut Vec<Row>,
     file: usize,
     idx: usize,
-    line: DiffLine,
-    anchors: &[usize],
+    diff: &FileDiff,
+    split: bool,
+    anchors: &[Vec<usize>],
     threads: &[Thread],
     is_folded: &dyn Fn(usize, &Thread) -> bool,
     width: usize,
 ) {
+    let line = diff.lines[idx];
+    let (idx, line, pair, ts) = match diff.partner[idx] {
+        // Side by side, a removed line and its added partner share a row, at the
+        // removed line's place; the added line doesn't get one of its own.
+        Some(_) if split && line.kind == LineKind::Add => return,
+        Some(j) if split => {
+            let ts: Vec<usize> = anchors[idx].iter().chain(&anchors[j]).copied().collect();
+            (j, diff.lines[j], Some(idx), ts)
+        }
+        _ => (idx, line, None, anchors[idx].clone()),
+    };
     rows.push(Row {
         file,
-        kind: RowKind::Line { idx, line },
+        kind: RowKind::Line { idx, line, pair },
     });
-    for &t in anchors {
+    for t in ts {
         push_thread(rows, file, t, &threads[t], is_folded(t, &threads[t]), width);
     }
+}
+
+/// The diff of every file in the view as one git-style patch.
+pub fn pipe_input(v: &View, context: usize) -> Result<String, String> {
+    let files = v.files.ok_or("Nothing loaded yet.")?;
+    let mut out = String::new();
+    for f in files {
+        match &f.diff {
+            None => return Err("Still loading; try again in a moment.".into()),
+            Some(Err(e)) => return Err(format!("{}: {e}", f.change.path())),
+            Some(Ok(d)) => out.push_str(&patch::file_patch(&f.change, d, context)),
+        }
+    }
+    Ok(out)
 }
 
 fn push_thread(
@@ -992,10 +1079,12 @@ pub fn thread_lines(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     v: &View,
     viewed: &ViewedStore,
     row: &Row,
+    split: bool,
     is_cursor: bool,
     width: usize,
     gutter: usize,
@@ -1074,7 +1163,29 @@ fn render_row(
                 p.dim(),
             ),
         ]),
-        RowKind::Line { line, .. } => {
+        RowKind::Line { idx, line, pair } if split => {
+            let Some(diff) = file_diff(v, row.file) else {
+                return Line::raw("");
+            };
+            let half_l = width.saturating_sub(2) / 2;
+            let half_r = width.saturating_sub(2) - half_l;
+            // Left: the old line (context, removed, or a pair's removed half).
+            let left = match (line.kind, pair) {
+                (_, Some(j)) => Some((*j, diff.lines[*j])),
+                (LineKind::Context | LineKind::Delete, None) => Some((*idx, *line)),
+                (LineKind::Add, None) => None,
+            };
+            let right = match line.kind {
+                LineKind::Delete => None,
+                _ => Some((*idx, *line)),
+            };
+            let mut spans = vec![marker];
+            spans.extend(side_cell(diff, left, Side::Before, half_l, d, p));
+            spans.push(Span::styled("│", p.dim()));
+            spans.extend(side_cell(diff, right, Side::After, half_r, d, p));
+            Line::from(spans)
+        }
+        RowKind::Line { idx, line, .. } => {
             let Some(diff) = file_diff(v, row.file) else {
                 return Line::raw("");
             };
@@ -1093,12 +1204,7 @@ fn render_row(
                 Span::styled(format!("{sign} "), fg),
             ];
             let room = width.saturating_sub(gutter);
-            match diff.styled(line) {
-                Some(styled) => spans.extend(clip(styled, room)),
-                None => spans.push(Span::styled(ui::truncate(diff.text(line), room), fg)),
-            }
-            let used: usize = spans.iter().map(|s| s.content.width()).sum();
-            spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+            spans.extend(code_spans(diff, *idx, line, room, p));
             let mut l = Line::from(spans);
             if line.kind != LineKind::Context {
                 l = l.patch_style(bg);
@@ -1113,6 +1219,116 @@ fn render_row(
         line = line.patch_style(p.cursor());
     }
     line
+}
+
+/// Columns side by side needs: two 80-column-ish halves would be nicer, but 120 still
+/// leaves each side about 50 columns of code.
+pub const MIN_SPLIT_WIDTH: usize = 120;
+
+/// One half of a side-by-side row: line number, sign and code, `width` columns.
+fn side_cell(
+    diff: &FileDiff,
+    line: Option<(usize, DiffLine)>,
+    side: Side,
+    width: usize,
+    digits: usize,
+    p: Palette,
+) -> Vec<Span<'static>> {
+    let Some((idx, mut l)) = line else {
+        return vec![Span::raw(" ".repeat(width))];
+    };
+    // A context line shows its old number on the left and new number on the right.
+    let num = match side {
+        Side::Before => l.old,
+        Side::After => l.new,
+    };
+    if l.kind == LineKind::Context && side == Side::Before {
+        // Show the old text (identical to the new, but its own highlighting).
+        l.new = None;
+    }
+    let (sign, bg, fg) = match l.kind {
+        LineKind::Add => ("+", p.add_bg(), p.add_fg()),
+        LineKind::Delete => ("-", p.del_bg(), p.del_fg()),
+        LineKind::Context => (" ", Style::new(), Style::new()),
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!(
+                "{} ",
+                num.map_or(" ".repeat(digits), |n| format!("{:>digits$}", n + 1))
+            ),
+            p.dim(),
+        ),
+        Span::styled(format!("{sign} "), fg),
+    ];
+    spans.extend(code_spans(
+        diff,
+        idx,
+        &l,
+        width.saturating_sub(digits + 3),
+        p,
+    ));
+    spans.into_iter().map(|s| s.patch_style(bg)).collect()
+}
+
+/// A diff line's code, highlighted, with changed words marked, padded to `width`.
+fn code_spans(
+    diff: &FileDiff,
+    idx: usize,
+    line: &DiffLine,
+    width: usize,
+    p: Palette,
+) -> Vec<Span<'static>> {
+    let fg = match line.kind {
+        LineKind::Add => p.add_fg(),
+        LineKind::Delete => p.del_fg(),
+        LineKind::Context => Style::new(),
+    };
+    let plain = [(fg, diff.text(line).to_string())];
+    let base: &[(Style, String)] = diff.styled(line).map_or(&plain, |s| s.as_slice());
+    let marked = match diff.words.get(&idx) {
+        Some(ranges) => {
+            let emph = if line.kind == LineKind::Add {
+                p.add_emph()
+            } else {
+                p.del_emph()
+            };
+            mark(base, ranges, emph)
+        }
+        None => base.to_vec(),
+    };
+    let mut spans = clip(&marked, width);
+    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    spans
+}
+
+/// Splits styled pieces at the edges of `ranges` (byte offsets into the whole line) and
+/// patches `emph` onto the parts inside them.
+fn mark(
+    base: &[(Style, String)],
+    ranges: &[std::ops::Range<usize>],
+    emph: Style,
+) -> Vec<(Style, String)> {
+    let mut out = vec![];
+    let mut pos = 0;
+    for (style, text) in base {
+        let end = pos + text.len();
+        let mut cuts = vec![pos, end];
+        for r in ranges {
+            cuts.extend([r.start, r.end].into_iter().filter(|&c| c > pos && c < end));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let piece = &text[w[0] - pos..w[1] - pos];
+            let inside = ranges.iter().any(|r| r.start <= w[0] && w[1] <= r.end);
+            let s = if inside { style.patch(emph) } else { *style };
+            out.push((s, piece.to_string()));
+        }
+        pos = end;
+    }
+    out
 }
 
 /// Highlighted spans cut to `width` columns.
@@ -1231,6 +1447,7 @@ mod tests {
             &|_, _| false,
             &HashSet::new(),
             80,
+            false,
         );
         assert_eq!(kinds(&rows), vec!["H", "~4", "c", "d", "a", "c", "~3", "_"]);
         let full = build_rows(
@@ -1239,6 +1456,7 @@ mod tests {
             &|_, _| false,
             &HashSet::new(),
             80,
+            false,
         );
         assert_eq!(
             full.iter()
@@ -1252,7 +1470,14 @@ mod tests {
     fn expanded_block_shows_lines() {
         let s = state_with(OLD, NEW, vec![]);
         let exp: HashSet<_> = [(0, 0)].into();
-        let rows = build_rows(&View::new(&s, &None), Some(1), &|_, _| false, &exp, 80);
+        let rows = build_rows(
+            &View::new(&s, &None),
+            Some(1),
+            &|_, _| false,
+            &exp,
+            80,
+            false,
+        );
         assert_eq!(kinds(&rows)[..6], ["H", "c", "c", "c", "c", "c"]);
     }
 
@@ -1266,6 +1491,7 @@ mod tests {
             &|_, _| false,
             &HashSet::new(),
             80,
+            false,
         );
         assert_eq!(kinds(&rows)[..4], ["H", "c", "C", "b"]);
     }
@@ -1279,6 +1505,7 @@ mod tests {
             &|_, t| t.items.len() >= AUTO_FOLD_AT,
             &HashSet::new(),
             80,
+            false,
         );
         let k = kinds(&rows);
         assert!(k.contains(&"F4".to_string()), "{k:?}");
@@ -1293,5 +1520,67 @@ mod tests {
         );
         let s: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(s, "abcd…");
+    }
+
+    #[test]
+    fn changed_words_are_marked() {
+        let s = state_with("let x = seen(a);\n", "let x = seen_set(a);\n", vec![]);
+        let v = View::new(&s, &None);
+        let diff = file_diff(&v, 0).unwrap();
+        let p = Palette { color: true };
+        let spans = code_spans(diff, 1, &diff.lines[1], 40, p);
+        let marked: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.style.bg == p.add_emph().bg)
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(marked, vec!["seen_set"]);
+        let spans = code_spans(diff, 0, &diff.lines[0], 40, p);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "seen" && s.style.bg == p.del_emph().bg)
+        );
+    }
+
+    #[test]
+    fn mark_splits_highlighted_pieces() {
+        let base = vec![
+            (Style::new(), "abc".to_string()),
+            (Style::new(), "def".to_string()),
+        ];
+        let emph = Style::new().bg(ratatui::style::Color::Red);
+        let ranges = [std::ops::Range { start: 2, end: 4 }];
+        let out = mark(&base, &ranges, emph);
+        let text: Vec<(&str, bool)> = out
+            .iter()
+            .map(|(s, t)| (t.as_str(), s.bg.is_some()))
+            .collect();
+        assert_eq!(
+            text,
+            vec![("ab", false), ("c", true), ("d", true), ("ef", false)]
+        );
+    }
+
+    #[test]
+    fn split_rows_pair_removed_with_added() {
+        let s = state_with("a\nb\nc\nz\n", "a\nB\nz\n", vec![]);
+        let rows = build_rows(
+            &View::new(&s, &None),
+            Some(3),
+            &|_, _| false,
+            &HashSet::new(),
+            80,
+            true,
+        );
+        let lines: Vec<(usize, Option<usize>)> = rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Line { idx, pair, .. } => Some((idx, pair)),
+                _ => None,
+            })
+            .collect();
+        // a | b→B paired | c removed alone | z
+        assert_eq!(lines, vec![(0, None), (3, Some(1)), (2, None), (4, None)]);
     }
 }

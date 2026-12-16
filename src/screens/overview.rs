@@ -39,6 +39,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("M", "merge (choose fast-forward, squash or three-way)"),
     ("X", "close without merging"),
     ("t", "activity timeline"),
+    ("|", "pipe the whole diff to a command"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,12 @@ impl OverviewScreen {
             }
         } else if key.code == KeyCode::Char('t') {
             return Action::Push(Screen::Activity(ActivityScreen::new()));
+        } else if key.code == KeyCode::Char('|') {
+            return Action::Prompt(crate::app::Prompt {
+                kind: PromptKind::Pipe,
+                label: "Pipe diff to: ".into(),
+                input: String::new(),
+            });
         } else if let KeyCode::Char(
             c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+' | 'a' | 'A' | 'M' | 'X'),
         ) = key.code
@@ -161,8 +168,21 @@ impl OverviewScreen {
         Action::None
     }
 
-    pub fn on_prompt(&mut self, _: PromptKind, _: Option<String>, _: &mut Ctx) -> Action {
-        Action::None
+    pub fn on_prompt(&mut self, kind: PromptKind, text: Option<String>, ctx: &mut Ctx) -> Action {
+        let (PromptKind::Pipe, Some(cmd), Some(state)) = (kind, text, ctx.pr.as_ref()) else {
+            return Action::None;
+        };
+        if cmd.trim().is_empty() {
+            return Action::None;
+        }
+        let view = super::pager::View::new(state, &None);
+        match super::pager::pipe_input(&view, ctx.settings.context_lines) {
+            Ok(input) => Action::Run(crate::external::Run::Pipe { cmd, input }),
+            Err(e) => {
+                ctx.fail(e);
+                Action::None
+            }
+        }
     }
 
     pub fn title(&self, pr: Option<&PrState>, viewed: &ViewedStore) -> (String, String) {

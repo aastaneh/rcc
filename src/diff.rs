@@ -2,6 +2,8 @@
 
 use crate::highlight::{Highlighter, StyledLine};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,18 @@ pub struct FileDiff {
     pub additions: usize,
     pub deletions: usize,
     pub binary: bool,
+    /// For each diff line, the line it sits beside in a side-by-side view: removed and
+    /// added lines in the same change block, paired in order.
+    pub partner: Vec<Option<usize>>,
+    /// Byte ranges of the words that changed, by diff line, for paired lines that are
+    /// similar enough for word highlighting to help.
+    pub words: HashMap<usize, Vec<Range<usize>>>,
+    /// The original lines (tabs intact), kept only when they differ from the display text.
+    pub old_raw: Option<Vec<String>>,
+    pub new_raw: Option<Vec<String>>,
+    /// Whether each version ends with a newline.
+    pub old_eol: bool,
+    pub new_eol: bool,
 }
 
 impl FileDiff {
@@ -48,6 +62,26 @@ impl FileDiff {
             Some(h) => (h.highlight(path, &old_lines), h.highlight(path, &new_lines)),
             None => (None, None),
         };
+        let partner = partners(&lines);
+        let mut words = HashMap::new();
+        for (i, p) in partner.iter().enumerate() {
+            if let Some(j) = *p
+                && lines[i].kind == LineKind::Delete
+                && let (Some(o), Some(n)) = (lines[i].old, lines[j].new)
+                && let Some((a, b)) = word_ranges(&old_lines[o], &new_lines[n])
+            {
+                words.insert(i, a);
+                words.insert(j, b);
+            }
+        }
+        let raw = |bytes: &[u8]| {
+            bytes.contains(&b'\t').then(|| {
+                String::from_utf8_lossy(bytes)
+                    .lines()
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                    .collect()
+            })
+        };
         FileDiff {
             old_lines,
             new_lines,
@@ -57,7 +91,22 @@ impl FileDiff {
             additions,
             deletions,
             binary: false,
+            partner,
+            words,
+            old_raw: raw(old),
+            new_raw: raw(new),
+            old_eol: old.is_empty() || old.ends_with(b"\n"),
+            new_eol: new.is_empty() || new.ends_with(b"\n"),
         }
+    }
+
+    /// Old line `i` as it is in the file (tabs intact).
+    pub fn old_source(&self, i: usize) -> &str {
+        self.old_raw.as_ref().map_or(&self.old_lines[i], |r| &r[i])
+    }
+
+    pub fn new_source(&self, i: usize) -> &str {
+        self.new_raw.as_ref().map_or(&self.new_lines[i], |r| &r[i])
     }
 
     /// The source text of a diff line.
@@ -76,6 +125,127 @@ impl FileDiff {
             _ => None,
         }
     }
+}
+
+/// Pairs the i-th removed line of each change block with its i-th added line.
+fn partners(lines: &[DiffLine]) -> Vec<Option<usize>> {
+    let mut out = vec![None; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind == LineKind::Context {
+            i += 1;
+            continue;
+        }
+        let del_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Delete {
+            i += 1;
+        }
+        let add_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Add {
+            i += 1;
+        }
+        for k in 0..(add_start - del_start).min(i - add_start) {
+            out[del_start + k] = Some(add_start + k);
+            out[add_start + k] = Some(del_start + k);
+        }
+    }
+    out
+}
+
+/// Splits a line into words, runs of spaces, and single other characters.
+fn tokens(s: &str) -> Vec<(usize, &str)> {
+    #[derive(PartialEq)]
+    enum Class {
+        Word,
+        Space,
+        Other,
+    }
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            Class::Word
+        } else if c.is_whitespace() {
+            Class::Space
+        } else {
+            Class::Other
+        }
+    };
+    let mut out = vec![];
+    let mut start = 0;
+    let mut prev: Option<Class> = None;
+    for (i, c) in s.char_indices() {
+        let k = class(c);
+        if prev.as_ref().is_some_and(|p| *p != k || k == Class::Other) {
+            out.push((start, &s[start..i]));
+            start = i;
+        }
+        prev = Some(k);
+    }
+    if start < s.len() {
+        out.push((start, &s[start..]));
+    }
+    out
+}
+
+pub type Ranges = Vec<Range<usize>>;
+
+/// The changed byte ranges of two similar lines, or None when they share too little
+/// for word highlighting to mean anything.
+pub fn word_ranges(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
+    const MAX_TOKENS: usize = 500;
+    let a = tokens(old);
+    let b = tokens(new);
+    if a.len() > MAX_TOKENS || b.len() > MAX_TOKENS {
+        return None;
+    }
+    let at: Vec<&str> = a.iter().map(|t| t.1).collect();
+    let bt: Vec<&str> = b.iter().map(|t| t.1).collect();
+    let deadline = Some(Instant::now() + Duration::from_millis(50));
+    let mut same = 0;
+    let (mut ra, mut rb) = (vec![], vec![]);
+    let span = |toks: &[(usize, &str)], from: usize, len: usize| -> Option<Range<usize>> {
+        (len > 0).then(|| {
+            let last = toks[from + len - 1];
+            toks[from].0..last.0 + last.1.len()
+        })
+    };
+    for op in capture_diff_slices_deadline(Algorithm::Myers, &at, &bt, deadline) {
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                same += at[old_index..old_index + len]
+                    .iter()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| t.len())
+                    .sum::<usize>();
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => ra.extend(span(&a, old_index, old_len)),
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => rb.extend(span(&b, new_index, new_len)),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                ra.extend(span(&a, old_index, old_len));
+                rb.extend(span(&b, new_index, new_len));
+            }
+        }
+    }
+    let content = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let total = content(old) + content(new);
+    // Less than half in common: the whole line changed, so word marks would be noise.
+    if total == 0 || same * 2 * 2 < total {
+        return None;
+    }
+    Some((ra, rb))
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
@@ -166,6 +336,44 @@ mod tests {
             lines("\tx\r\ny"),
             vec!["    x".to_string(), "y".to_string()]
         );
+    }
+
+    #[test]
+    fn pairs_and_words() {
+        let f = FileDiff::build(
+            "a.rs",
+            b"keep\nlet x = seen(a);\ngone\n",
+            b"keep\nlet x = seen_set(a, b);\n",
+            None,
+        );
+        use LineKind::*;
+        let kinds: Vec<_> = f.lines.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, vec![Context, Delete, Delete, Add]);
+        assert_eq!(f.partner, vec![None, Some(3), None, Some(1)]);
+        let old = "let x = seen(a);";
+        let new = "let x = seen_set(a, b);";
+        let show = |s: &str, r: &[Range<usize>]| {
+            r.iter()
+                .map(|r| s[r.clone()].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(show(old, &f.words[&1]), vec!["seen"]);
+        assert_eq!(show(new, &f.words[&3]), vec!["seen_set", ", b"]);
+        assert!(!f.words.contains_key(&2));
+    }
+
+    #[test]
+    fn unrelated_lines_get_no_word_marks() {
+        assert!(word_ranges("fn main() {", "// totally different text here").is_none());
+        assert!(word_ranges("a b c d", "a b c e").is_some());
+    }
+
+    #[test]
+    fn tabs_kept_in_source() {
+        let f = FileDiff::build("Makefile", b"all:\n\tcc x.c", b"all:\n\tcc y.c\n", None);
+        assert_eq!(f.new_lines[1], "    cc y.c");
+        assert_eq!(f.new_source(1), "\tcc y.c");
+        assert!(!f.old_eol && f.new_eol);
     }
 
     #[test]

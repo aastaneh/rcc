@@ -228,6 +228,21 @@ impl Palette {
             Style::new()
         }
     }
+    /// Changed words within an added line.
+    pub fn add_emph(&self) -> Style {
+        if self.color {
+            Style::new().bg(Color::Rgb(0x2c, 0x5e, 0x3a))
+        } else {
+            Style::new().add_modifier(Modifier::UNDERLINED)
+        }
+    }
+    pub fn del_emph(&self) -> Style {
+        if self.color {
+            Style::new().bg(Color::Rgb(0x7a, 0x2e, 0x37))
+        } else {
+            Style::new().add_modifier(Modifier::UNDERLINED)
+        }
+    }
     pub fn add_fg(&self) -> Style {
         if self.color {
             Style::new().fg(Color::Green)

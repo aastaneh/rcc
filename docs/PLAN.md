@@ -61,7 +61,9 @@ ratatui. It follows the feature set of
 | `X` | close without merging (y/N confirm) |
 | `t` (overview) | activity timeline |
 
-Planned for later phases: `s` split view, `|` pipe, `!` shell.
+| `s` (pager) | side by side ↔ unified |
+| `\|` | pipe the diff (git patch format) to a command |
+| `!` | shell with `RCC_REPO`, `RCC_PR`, `RCC_SOURCE_COMMIT`… set |
 
 ## Decisions
 
@@ -105,9 +107,16 @@ Planned for later phases: `s` split view, `|` pipe, `!` shell.
    `$EDITOR` from a git-commit-style template.
 3. **PR actions** ✅: approve/revoke, merge (fast-forward/squash/three-way, with a
    conflict check first), close, showing one commit at a time, activity timeline.
-4. **Polish**: split view (`s`, with automatic fallback on narrow terminals), `|` and `!`,
+4. **Polish** ✅: split view (`s`, with automatic fallback on narrow terminals), `|` and `!`,
    highlighting of changed words within a line, config file
    (`~/.config/rcc/config.toml`).
+   - Side by side needs 120 columns; narrower, the pager stays unified and says why.
+     Removed and added lines in a change block pair up in order. `c` on a pair comments
+     on the right (new) side; comment on a removed line from the unified view.
+   - Word marks only appear on paired lines with at least half their text in common.
+   - `|` sends a `git diff`-style patch (tabs and missing final newlines intact, so
+     `git apply` takes it), then waits for Enter like mutt (`wait_after_pipe = false`
+     to skip).
 5. **Release**: GitHub repo, CI (fmt, clippy, tests), cargo-dist release binaries for
    linux-musl x86_64/aarch64 and macOS. Install with
    `curl -L …/rcc-x86_64-unknown-linux-musl.tar.xz | tar xJ -C ~/bin`.

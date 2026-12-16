@@ -49,6 +49,10 @@ Press `?` on any screen for its keys. The basics:
 | `M` | merge (`1` fast-forward, `2` squash, `3` three-way) |
 | `X` | close without merging |
 | `t` | activity timeline |
+| `s` | side by side ↔ unified (needs 120 columns) |
+| `\|` | pipe the diff to a command: `\| delta`, `\| vim -R -`, `\| wl-copy` |
+| `!` | shell, with `RCC_REPO`, `RCC_PR`, `RCC_SOURCE_COMMIT`, `RCC_DEST_COMMIT`, `RCC_MERGE_BASE` and the branch names set |
+
 
 Comments are written in `$VISUAL` or `$EDITOR` (falling back to `vi`). Write above the
 `>8` scissors line; everything below it is context and is ignored. Save an empty message
@@ -56,6 +60,21 @@ to cancel. Squash and three-way merges open the editor too, for the merge commit
 
 Viewed marks are saved in `~/.local/state/rcc/viewed.json` and clear themselves when a
 file changes.
+
+## Configuration
+
+Defaults go in `~/.config/rcc/config.toml`; command-line flags override them.
+`rcc --print-config` prints this example:
+
+```toml
+# profile = "default"
+# region = "us-east-1"
+# context = 3              # unchanged lines around each change
+# theme = "base16-ocean.dark"   # see rcc --list-themes
+# highlight = true         # syntax highlighting
+# split = false            # start the pager side by side
+# wait_after_pipe = true   # after |, wait for Enter before returning
+```
 
 ## IAM permissions
 

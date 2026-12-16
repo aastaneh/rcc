@@ -3,6 +3,7 @@
 use crate::compose::{self, Answer, Choice, EditIntent, MergeNext, Purpose, WriteOp};
 use crate::diff::FileDiff;
 use crate::editor;
+use crate::external::Run;
 use crate::model::*;
 use crate::screens::{Screen, overview::OverviewScreen, prs::PrsScreen, repos::ReposScreen};
 use crate::tasks::{Msg, Reload, Spawner};
@@ -192,12 +193,32 @@ impl PrState {
 }
 
 /// Things a screen needs besides itself.
+/// Preferences from the config file and command line.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    pub context_lines: usize,
+    /// Start pagers side by side.
+    pub split: bool,
+    /// After `|`, wait for Enter before returning.
+    pub wait_after_pipe: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            context_lines: 3,
+            split: false,
+            wait_after_pipe: true,
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub pr: &'a mut Option<PrState>,
     pub viewed: &'a mut ViewedStore,
     pub spawner: &'a Spawner,
     pub palette: Palette,
-    pub context_lines: usize,
+    pub settings: Settings,
     pub next_generation: &'a mut u64,
     pub message: &'a mut Option<(String, bool)>,
 }
@@ -224,6 +245,7 @@ pub enum PromptKind {
     Filter,
     Limit,
     Search,
+    Pipe,
 }
 
 pub struct Prompt {
@@ -243,6 +265,8 @@ pub enum Action {
     Edit(EditIntent),
     /// Ask a one-key question.
     Choose(Choice),
+    /// Hand the terminal to another program.
+    Run(Run),
 }
 
 /// An editor session waiting for the main loop to run it.
@@ -257,13 +281,14 @@ pub struct App {
     viewed: ViewedStore,
     spawner: Spawner,
     palette: Palette,
-    context_lines: usize,
+    settings: Settings,
     next_generation: u64,
     prompt: Option<Prompt>,
     help: bool,
     message: Option<(String, bool)>,
     choice: Option<Choice>,
     pending_edit: Option<EditRequest>,
+    pending_run: Option<Run>,
     /// Text whose post failed, offered again for the same purpose so it isn't lost.
     draft: Option<(Purpose, String)>,
     started: Instant,
@@ -276,7 +301,7 @@ impl App {
         spawner: Spawner,
         viewed: ViewedStore,
         palette: Palette,
-        context_lines: usize,
+        settings: Settings,
         header: String,
         repo: Option<String>,
         pr: Option<String>,
@@ -287,13 +312,14 @@ impl App {
             viewed,
             spawner,
             palette,
-            context_lines,
+            settings,
             next_generation: 0,
             prompt: None,
             help: false,
             message: None,
             choice: None,
             pending_edit: None,
+            pending_run: None,
             draft: None,
             started: Instant::now(),
             quit: false,
@@ -316,7 +342,7 @@ impl App {
             viewed: &mut self.viewed,
             spawner: &self.spawner,
             palette: self.palette,
-            context_lines: self.context_lines,
+            settings: self.settings,
             next_generation: &mut self.next_generation,
             message: &mut self.message,
         };
@@ -387,6 +413,12 @@ impl App {
             self.help = true;
             return;
         }
+        if key.code == KeyCode::Char('!') {
+            self.pending_run = Some(Run::Shell {
+                env: self.shell_env(),
+            });
+            return;
+        }
         let Some(mut top) = self.stack.pop() else {
             return;
         };
@@ -421,7 +453,57 @@ impl App {
                 self.pending_edit = Some(EditRequest { intent, template });
             }
             Action::Choose(c) => self.choice = Some(c),
+            Action::Run(r) => self.pending_run = Some(r),
         }
+    }
+
+    /// RCC_* variables for a `!` shell, describing the open PR.
+    fn shell_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![];
+        if let Some(state) = &self.pr {
+            env.push(("RCC_REPO".into(), state.repo.clone()));
+            env.push(("RCC_PR".into(), state.pr_id.clone()));
+            if let Some(pr) = &state.pr {
+                env.push((
+                    "RCC_SOURCE_BRANCH".into(),
+                    crate::model::short_ref(&pr.source_ref),
+                ));
+                env.push((
+                    "RCC_DEST_BRANCH".into(),
+                    crate::model::short_ref(&pr.dest_ref),
+                ));
+                for (k, v) in [
+                    ("RCC_SOURCE_COMMIT", &pr.source_commit),
+                    ("RCC_DEST_COMMIT", &pr.dest_commit),
+                    ("RCC_MERGE_BASE", &pr.merge_base),
+                ] {
+                    if let Some(v) = v {
+                        env.push((k.into(), v.clone()));
+                    }
+                }
+            }
+        } else if let Some(Screen::Prs(s)) = self.stack.last() {
+            env.push(("RCC_REPO".into(), s.repo.clone()));
+        }
+        env
+    }
+
+    /// The program the main loop should run now, if any.
+    pub fn take_run(&mut self) -> Option<Run> {
+        self.pending_run.take()
+    }
+
+    pub fn wait_after_pipe(&self) -> bool {
+        self.settings.wait_after_pipe
+    }
+
+    /// Called by the main loop with how the program ended.
+    pub fn finish_run(&mut self, result: anyhow::Result<Option<i32>>) {
+        self.message = match result {
+            Err(e) => Some((format!("{e:#}"), true)),
+            Ok(Some(code)) => Some((format!("Command exited with status {code}."), true)),
+            Ok(None) => None,
+        };
     }
 
     /// The editor session the main loop should run now, if any.
@@ -705,6 +787,10 @@ pub const COMMON_HELP: &[(&str, &str)] = &[
     ("q Esc ←", "back (q quits from the repository list)"),
     ("$ ^r", "reload"),
     ("?", "this help"),
+    (
+        "!",
+        "shell, with RCC_REPO, RCC_PR and the commits set; exit to return",
+    ),
     ("^c", "quit now"),
 ];
 
@@ -850,7 +936,7 @@ mod tests {
             spawner,
             viewed,
             Palette { color: true },
-            3,
+            Settings::default(),
             "test@region".into(),
             repo.map(String::from),
             pr.map(String::from),
@@ -879,7 +965,11 @@ mod tests {
     }
 
     fn screen(app: &mut App) -> String {
-        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        screen_w(app, 100)
+    }
+
+    fn screen_w(app: &mut App, width: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, 30)).unwrap();
         t.draw(|f| app.render(f)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
@@ -897,6 +987,7 @@ mod tests {
             let code = match c {
                 '\n' => KeyCode::Enter,
                 '\t' => KeyCode::Tab,
+                '\u{1b}' => KeyCode::Esc,
                 c => KeyCode::Char(c),
             };
             app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
@@ -1399,6 +1490,84 @@ mod tests {
         press(&mut app, "j\n"); // first file
         let s = screen(&mut app);
         assert!(s.contains("1/2 src/ledger.rs"), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn split_view_pairs_lines_when_wide_enough() {
+        let (mut app, mut rx, dir) = app(Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "\n");
+        screen(&mut app);
+        press(&mut app, "s");
+        let s = screen(&mut app);
+        assert!(
+            s.contains("Side by side needs 120 columns (this is 100)"),
+            "{s}"
+        );
+        assert!(!s.contains("· split"), "{s}");
+
+        let s = screen_w(&mut app, 140);
+        assert!(s.contains("· split"), "{s}");
+        // The removed line and the first added line share a row.
+        let row = s
+            .lines()
+            .find(|l| l.contains("push();") && l.contains("if seen() {"));
+        assert!(row.is_some(), "{s}");
+        let row = row.unwrap();
+        assert!(
+            row.find("push();").unwrap() < row.find('│').unwrap(),
+            "{row}"
+        );
+        // Context lines appear on both sides.
+        assert!(
+            s.lines().any(|l| l.matches("fn apply() {").count() == 2),
+            "{s}"
+        );
+
+        press(&mut app, "s");
+        let s = screen_w(&mut app, 140);
+        assert!(s.contains("Unified view.") && !s.contains("· split"), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pipe_sends_patch_and_remembers_command() {
+        let (mut app, mut rx, dir) = app(Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "\n");
+        screen(&mut app);
+        press(&mut app, "|less -R\n");
+        let Some(Run::Pipe { cmd, input }) = app.take_run() else {
+            panic!("expected a pipe");
+        };
+        assert_eq!(cmd, "less -R");
+        assert!(
+            input.starts_with("diff --git a/src/ledger.rs b/src/ledger.rs\n"),
+            "{input}"
+        );
+        assert!(input.contains("+    if seen() {\n"), "{input}");
+        assert!(input.contains("diff --git a/README.md b/README.md\nnew file mode 100644\n"));
+
+        press(&mut app, "|");
+        assert!(screen(&mut app).contains("Pipe diff to: less -R"));
+        press(&mut app, "\u{1b}");
+        app.finish_run(Ok(Some(2)));
+        assert!(screen(&mut app).contains("Command exited with status 2."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shell_gets_pr_variables() {
+        let (mut app, mut rx, dir) = app(Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "!");
+        let Some(Run::Shell { env }) = app.take_run() else {
+            panic!("expected a shell");
+        };
+        assert!(env.contains(&("RCC_REPO".into(), "svc".into())), "{env:?}");
+        assert!(env.contains(&("RCC_PR".into(), "7".into())), "{env:?}");
+        assert!(env.iter().any(|(k, _)| k == "RCC_SOURCE_COMMIT"), "{env:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
