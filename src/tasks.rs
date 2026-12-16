@@ -16,6 +16,20 @@ const CONCURRENCY: usize = 8;
 
 pub type ScreenId = u64;
 
+/// Which diff a file list belongs to: None for the whole PR, or a single commit id.
+pub type Scope = Option<String>;
+
+/// Most commits listed for one PR (they're fetched one at a time).
+const MAX_COMMITS: usize = 100;
+
+/// What to reload after a successful write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    Comments,
+    Approvals,
+    Everything,
+}
+
 pub enum Msg {
     Repos {
         screen: ScreenId,
@@ -34,24 +48,44 @@ pub enum Msg {
     Files {
         pr_id: String,
         generation: u64,
+        scope: Scope,
         result: Result<Vec<FileChange>>,
     },
     FileDiff {
         pr_id: String,
         generation: u64,
+        scope: Scope,
         index: usize,
         result: Result<FileDiff, String>,
+    },
+    Commits {
+        pr_id: String,
+        generation: u64,
+        result: Result<Vec<CommitInfo>>,
+    },
+    /// `for_merge` is set when the user asked to merge; otherwise it's the overview's check.
+    MergeCheck {
+        pr_id: String,
+        generation: u64,
+        strategy: MergeStrategy,
+        for_merge: bool,
+        result: Result<MergeCheck>,
+    },
+    Activity {
+        pr_id: String,
+        generation: u64,
+        result: Result<Vec<ActivityEvent>>,
     },
     Comments {
         pr_id: String,
         generation: u64,
         result: Result<Vec<CommentGroup>>,
     },
-    /// A write finished; Ok carries the message to show.
+    /// A write finished; Ok carries the message to show and what to reload.
     Written {
         pr_id: String,
         generation: u64,
-        result: Result<&'static str>,
+        result: Result<(&'static str, Reload)>,
     },
     Approvals {
         pr_id: String,
@@ -151,13 +185,29 @@ impl Spawner {
     pub fn write(&self, op: WriteOp, pr_id: String, generation: u64) {
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let done = op.done_message();
+            let done = (op.done_message(), op.reload());
             let result = match op {
                 WriteOp::Post(target, text) => api.post_comment(&target, &text).await,
                 WriteOp::Reply(id, text) => api.post_reply(&id, &text).await,
                 WriteOp::Update(id, text) => api.update_comment(&id, &text).await,
                 WriteOp::Delete(id) => api.delete_comment(&id).await,
                 WriteOp::React(id, code) => api.put_reaction(&id, &code).await,
+                WriteOp::Approve {
+                    pr_id,
+                    revision,
+                    approve,
+                } => api.update_approval(&pr_id, &revision, approve).await,
+                WriteOp::Merge {
+                    pr_id,
+                    repo,
+                    source_commit,
+                    strategy,
+                    message,
+                } => {
+                    api.merge(&pr_id, &repo, &source_commit, strategy, message.as_deref())
+                        .await
+                }
+                WriteOp::Close { pr_id } => api.close(&pr_id).await,
             }
             .map(|_| done);
             let _ = tx.send(Msg::Written {
@@ -177,6 +227,106 @@ impl Spawner {
                 generation,
                 result,
             });
+        });
+    }
+
+    pub fn load_approvals(&self, pr: &PullRequest, generation: u64) {
+        let (this, pr) = (self.clone(), pr.clone());
+        tokio::spawn(async move { this.approvals(pr, generation).await });
+    }
+
+    async fn approvals(&self, pr: PullRequest, generation: u64) {
+        let Some(rev) = pr.revision_id.clone() else {
+            return;
+        };
+        let result = async {
+            let (a, e) = tokio::join!(
+                self.api.get_approvals(&pr.id, &rev),
+                self.api.evaluate_rules(&pr.id, &rev)
+            );
+            Ok((a?, e?))
+        }
+        .await;
+        let _ = self.tx.send(Msg::Approvals {
+            pr_id: pr.id,
+            generation,
+            result,
+        });
+    }
+
+    /// Checks whether the PR merges cleanly into its destination branch.
+    pub fn check_merge(
+        &self,
+        pr: &PullRequest,
+        strategy: MergeStrategy,
+        generation: u64,
+        for_merge: bool,
+    ) {
+        let (api, tx, pr) = (self.api.clone(), self.tx.clone(), pr.clone());
+        tokio::spawn(async move {
+            let result = match &pr.source_commit {
+                Some(src) => api.merge_check(&pr.repo, src, &pr.dest_ref, strategy).await,
+                None => Err(anyhow::anyhow!("this PR has no source commit")),
+            };
+            let _ = tx.send(Msg::MergeCheck {
+                pr_id: pr.id,
+                generation,
+                strategy,
+                for_merge,
+                result,
+            });
+        });
+    }
+
+    pub fn load_activity(&self, pr_id: String, generation: u64) {
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let result = api.get_events(&pr_id).await;
+            let _ = tx.send(Msg::Activity {
+                pr_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    /// Loads the diff of one commit against its first parent.
+    pub fn load_commit(&self, pr: &PullRequest, commit: &CommitInfo, generation: u64) {
+        let (this, pr, commit) = (self.clone(), pr.clone(), commit.clone());
+        tokio::spawn(async move {
+            let before = commit.parents.first().cloned();
+            this.load_files(
+                &pr,
+                Some(commit.id.clone()),
+                before,
+                commit.id.clone(),
+                generation,
+            )
+            .await;
+        });
+    }
+
+    /// The PR's commits, oldest first: first parents from the source tip to the merge base.
+    async fn commits(&self, pr: PullRequest, generation: u64) {
+        let result = async {
+            let mut out = Vec::new();
+            let mut next = pr.source_commit.clone();
+            while let Some(id) = next {
+                if Some(&id) == pr.merge_base.as_ref() || out.len() >= MAX_COMMITS {
+                    break;
+                }
+                let c = self.api.get_commit(&pr.repo, &id).await?;
+                next = c.parents.first().cloned();
+                out.push(c);
+            }
+            out.reverse();
+            Ok(out)
+        }
+        .await;
+        let _ = self.tx.send(Msg::Commits {
+            pr_id: pr.id,
+            generation,
+            result,
         });
     }
 
@@ -216,50 +366,53 @@ impl Spawner {
                     });
                 }
             };
-            let approvals = {
-                let (api, tx, pr) = (api.clone(), this.tx.clone(), pr.clone());
-                async move {
-                    let Some(rev) = pr.revision_id.clone() else {
-                        return;
-                    };
-                    let result = async {
-                        let (a, e) = tokio::join!(
-                            api.get_approvals(&pr.id, &rev),
-                            api.evaluate_rules(&pr.id, &rev)
-                        );
-                        Ok((a?, e?))
+            if pr.status == PrStatus::Open {
+                this.check_merge(&pr, MergeStrategy::ThreeWay, generation, false);
+            }
+            let before = pr.merge_base.clone().or(pr.dest_commit.clone());
+            let files = async {
+                match pr.source_commit.clone() {
+                    Some(after) => this.load_files(&pr, None, before, after, generation).await,
+                    None => {
+                        let _ = this.tx.send(Msg::Files {
+                            pr_id: pr.id.clone(),
+                            generation,
+                            scope: None,
+                            result: Ok(vec![]),
+                        });
                     }
-                    .await;
-                    let _ = tx.send(Msg::Approvals {
-                        pr_id: pr.id,
-                        generation,
-                        result,
-                    });
                 }
             };
-            tokio::join!(comments, approvals, this.load_files(pr, generation));
+            tokio::join!(
+                comments,
+                this.approvals(pr.clone(), generation),
+                this.commits(pr.clone(), generation),
+                files
+            );
         });
     }
 
-    async fn load_files(&self, pr: PullRequest, generation: u64) {
+    /// Loads a file list and then every file's diff, for the whole PR or one commit.
+    async fn load_files(
+        &self,
+        pr: &PullRequest,
+        scope: Scope,
+        before: Option<String>,
+        after: String,
+        generation: u64,
+    ) {
         let pr_id = pr.id.clone();
-        let (Some(after), Some(before)) = (
-            pr.source_commit.clone(),
-            pr.merge_base.clone().or(pr.dest_commit.clone()),
-        ) else {
-            let _ = self.tx.send(Msg::Files {
-                pr_id,
-                generation,
-                result: Ok(vec![]),
-            });
-            return;
-        };
-        let files = match self.api.get_differences(&pr.repo, &before, &after).await {
+        let files = match self
+            .api
+            .get_differences(&pr.repo, before.as_deref(), &after)
+            .await
+        {
             Ok(f) => f,
             Err(e) => {
                 let _ = self.tx.send(Msg::Files {
                     pr_id,
                     generation,
+                    scope,
                     result: Err(e),
                 });
                 return;
@@ -268,17 +421,19 @@ impl Spawner {
         let _ = self.tx.send(Msg::Files {
             pr_id: pr_id.clone(),
             generation,
+            scope: scope.clone(),
             result: Ok(files.clone()),
         });
 
         futures::stream::iter(files.into_iter().enumerate())
             .for_each_concurrent(CONCURRENCY, |(index, file)| {
-                let (api, tx, hl, repo, pr_id) = (
+                let (api, tx, hl, repo, pr_id, scope) = (
                     self.api.clone(),
                     self.tx.clone(),
                     self.highlighter.clone(),
                     pr.repo.clone(),
                     pr_id.clone(),
+                    scope.clone(),
                 );
                 async move {
                     let fetch = |b: Option<BlobRef>| {
@@ -306,6 +461,7 @@ impl Spawner {
                     let _ = tx.send(Msg::FileDiff {
                         pr_id,
                         generation,
+                        scope,
                         index,
                         result,
                     });

@@ -3,7 +3,8 @@
 
 use crate::app::PrState;
 use crate::diff::{FileDiff, LineKind};
-use crate::model::{CommentTarget, Location, Side};
+use crate::model::{CommentTarget, Location, MergeStrategy, PrStatus, Side};
+use crate::tasks::Reload;
 use crate::threads::{Thread, ThreadItem};
 use crate::ui;
 
@@ -22,8 +23,16 @@ pub const REACTIONS: [(&str, &str); 8] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
     Comment(CommentTarget),
-    Reply { comment_id: String },
-    Edit { comment_id: String },
+    Reply {
+        comment_id: String,
+    },
+    Edit {
+        comment_id: String,
+    },
+    /// The commit message of a squash or three-way merge.
+    MergeMessage {
+        strategy: MergeStrategy,
+    },
 }
 
 /// A request to open the editor, made by a screen.
@@ -44,6 +53,21 @@ pub enum WriteOp {
     Update(String, String),
     Delete(String),
     React(String, String),
+    Approve {
+        pr_id: String,
+        revision: String,
+        approve: bool,
+    },
+    Merge {
+        pr_id: String,
+        repo: String,
+        source_commit: String,
+        strategy: MergeStrategy,
+        message: Option<String>,
+    },
+    Close {
+        pr_id: String,
+    },
 }
 
 impl WriteOp {
@@ -52,6 +76,7 @@ impl WriteOp {
             Purpose::Comment(t) => WriteOp::Post(t, text),
             Purpose::Reply { comment_id } => WriteOp::Reply(comment_id, text),
             Purpose::Edit { comment_id } => WriteOp::Update(comment_id, text),
+            Purpose::MergeMessage { .. } => unreachable!("merges are built by compose::merge_op"),
         }
     }
 
@@ -62,6 +87,18 @@ impl WriteOp {
             WriteOp::Update(..) => "Comment updated.",
             WriteOp::Delete(..) => "Comment deleted.",
             WriteOp::React(..) => "Reaction saved.",
+            WriteOp::Approve { approve: true, .. } => "Approved.",
+            WriteOp::Approve { approve: false, .. } => "Approval revoked.",
+            WriteOp::Merge { .. } => "Merged.",
+            WriteOp::Close { .. } => "Pull request closed.",
+        }
+    }
+
+    pub fn reload(&self) -> Reload {
+        match self {
+            WriteOp::Approve { .. } => Reload::Approvals,
+            WriteOp::Merge { .. } | WriteOp::Close { .. } => Reload::Everything,
+            _ => Reload::Comments,
         }
     }
 }
@@ -71,6 +108,18 @@ impl WriteOp {
 pub enum Choice {
     Delete { comment_id: String, author: String },
     React { comment_id: String },
+    Approve { op: WriteOp, question: String },
+    Close { op: WriteOp, question: String },
+    MergeStrategy { dest: String },
+    FastForward { op: WriteOp, question: String },
+}
+
+/// What a key press on a choice leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Write(WriteOp),
+    /// Check the merge, then continue with the strategy.
+    CheckMerge(MergeStrategy),
 }
 
 impl Choice {
@@ -85,20 +134,44 @@ impl Choice {
                     .collect();
                 format!("React: {}   (other keys cancel) ", opts.join("  "))
             }
+            Choice::Approve { question, .. }
+            | Choice::Close { question, .. }
+            | Choice::FastForward { question, .. } => format!("{question} (y/N) "),
+            Choice::MergeStrategy { dest } => {
+                let opts: Vec<String> = MergeStrategy::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{} {}", i + 1, s.label()))
+                    .collect();
+                format!(
+                    "Merge into {dest}: {}   (other keys cancel) ",
+                    opts.join("  ")
+                )
+            }
         }
     }
 
-    /// The write a key press asks for, if any.
-    pub fn answer(&self, c: char) -> Option<WriteOp> {
+    /// What a key press asks for, if anything.
+    pub fn answer(&self, c: char) -> Option<Answer> {
+        let yes = matches!(c, 'y' | 'Y');
+        let digit = || c.to_digit(10)?.checked_sub(1).map(|i| i as usize);
         match self {
             Choice::Delete { comment_id, .. } => {
-                matches!(c, 'y' | 'Y').then(|| WriteOp::Delete(comment_id.clone()))
+                yes.then(|| Answer::Write(WriteOp::Delete(comment_id.clone())))
             }
             Choice::React { comment_id } => {
-                let i = c.to_digit(10)? as usize;
-                let (code, _) = REACTIONS.get(i.checked_sub(1)?)?;
-                Some(WriteOp::React(comment_id.clone(), code.to_string()))
+                let (code, _) = REACTIONS.get(digit()?)?;
+                Some(Answer::Write(WriteOp::React(
+                    comment_id.clone(),
+                    code.to_string(),
+                )))
             }
+            Choice::Approve { op, .. }
+            | Choice::Close { op, .. }
+            | Choice::FastForward { op, .. } => yes.then(|| Answer::Write(op.clone())),
+            Choice::MergeStrategy { .. } => MergeStrategy::ALL
+                .get(digit()?)
+                .map(|s| Answer::CheckMerge(*s)),
         }
     }
 }
@@ -290,6 +363,125 @@ pub fn react(item: &ThreadItem) -> Choice {
     }
 }
 
+/// The open PR and its source commit, or why it can't be acted on.
+fn open_pr(state: &PrState) -> Result<(&crate::model::PullRequest, String), String> {
+    let pr = state.pr.as_ref().ok_or("The PR is still loading.")?;
+    if pr.status != PrStatus::Open {
+        return Err(format!("This PR is {}.", pr.status.label()));
+    }
+    let src = pr
+        .source_commit
+        .clone()
+        .ok_or("This PR has no source commit.")?;
+    Ok((pr, src))
+}
+
+pub fn approve(state: &PrState, approve: bool) -> Result<Choice, String> {
+    let (pr, _) = open_pr(state)?;
+    let revision = pr
+        .revision_id
+        .clone()
+        .ok_or("This PR has no revision to approve.")?;
+    let question = if approve {
+        format!("Approve PR #{}?", pr.id)
+    } else {
+        format!("Revoke your approval of PR #{}?", pr.id)
+    };
+    Ok(Choice::Approve {
+        op: WriteOp::Approve {
+            pr_id: pr.id.clone(),
+            revision,
+            approve,
+        },
+        question,
+    })
+}
+
+pub fn close(state: &PrState) -> Result<Choice, String> {
+    let (pr, _) = open_pr(state)?;
+    Ok(Choice::Close {
+        op: WriteOp::Close {
+            pr_id: pr.id.clone(),
+        },
+        question: format!("Close PR #{} without merging?", pr.id),
+    })
+}
+
+pub fn merge(state: &PrState) -> Result<Choice, String> {
+    let (pr, _) = open_pr(state)?;
+    Ok(Choice::MergeStrategy {
+        dest: pr.dest_ref.clone(),
+    })
+}
+
+pub fn merge_op(
+    state: &PrState,
+    strategy: MergeStrategy,
+    message: Option<String>,
+) -> Result<WriteOp, String> {
+    let (pr, source_commit) = open_pr(state)?;
+    Ok(WriteOp::Merge {
+        pr_id: pr.id.clone(),
+        repo: pr.repo.clone(),
+        source_commit,
+        strategy,
+        message,
+    })
+}
+
+/// After a clean merge check: what to do next for this strategy.
+pub enum MergeNext {
+    Confirm(Choice),
+    Edit(EditIntent),
+}
+
+pub fn merge_next(
+    state: &PrState,
+    strategy: MergeStrategy,
+    check: &crate::model::MergeCheck,
+) -> Result<MergeNext, String> {
+    let (pr, _) = open_pr(state)?;
+    if !check.mergeable {
+        return Err(match (strategy, check.conflicts.len()) {
+            (MergeStrategy::FastForward, 0) => format!(
+                "Can't fast-forward: {} has moved on. Try squash or three-way.",
+                pr.dest_ref
+            ),
+            (_, 0) => "CodeCommit says this PR can't be merged.".to_string(),
+            (_, n) => format!(
+                "Conflicts in {n} file{}: {}. Resolve them on the source branch first.",
+                if n == 1 { "" } else { "s" },
+                check.conflicts.join(", ")
+            ),
+        });
+    }
+    if strategy == MergeStrategy::FastForward {
+        let op = merge_op(state, strategy, None)?;
+        return Ok(MergeNext::Confirm(Choice::FastForward {
+            op,
+            question: format!("Fast-forward {} to {}?", pr.dest_ref, pr.source_ref),
+        }));
+    }
+    let mut prefill = pr.title.clone();
+    if !pr.description.trim().is_empty() {
+        prefill.push_str("\n\n");
+        prefill.push_str(pr.description.trim());
+    }
+    Ok(MergeNext::Edit(EditIntent {
+        purpose: Purpose::MergeMessage { strategy },
+        prefill,
+        context: vec![
+            format!(
+                "{} merge of {} into {}",
+                strategy.label(),
+                pr_line(state),
+                pr.dest_ref
+            ),
+            "This is the merge commit message. Save to merge; an empty message cancels.".into(),
+        ],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,19 +492,34 @@ mod tests {
             comment_id: "c".into(),
             author: "bob".into(),
         };
-        assert_eq!(d.answer('y'), Some(WriteOp::Delete("c".into())));
+        assert_eq!(
+            d.answer('y'),
+            Some(Answer::Write(WriteOp::Delete("c".into())))
+        );
         assert_eq!(d.answer('n'), None);
         let r = Choice::React {
             comment_id: "c".into(),
         };
         assert_eq!(
             r.answer('1'),
-            Some(WriteOp::React("c".into(), ":thumbsup:".into()))
+            Some(Answer::Write(WriteOp::React(
+                "c".into(),
+                ":thumbsup:".into()
+            )))
         );
         assert_eq!(
             r.answer('8'),
-            Some(WriteOp::React("c".into(), ":eyes:".into()))
+            Some(Answer::Write(WriteOp::React("c".into(), ":eyes:".into())))
         );
+        let m = Choice::MergeStrategy {
+            dest: "main".into(),
+        };
+        assert_eq!(
+            m.answer('2'),
+            Some(Answer::CheckMerge(MergeStrategy::Squash))
+        );
+        assert_eq!(m.answer('4'), None);
+        assert!(m.label().contains("1 fast-forward  2 squash  3 three-way"));
         assert_eq!(r.answer('0'), None);
         assert_eq!(r.answer('9'), None);
         assert!(r.label().contains("1👍"));

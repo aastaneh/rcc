@@ -1,6 +1,7 @@
 //! The PR overview, like mutt's attachment menu: description, approvals, the file list
 //! (choose a file to open the pager there) and general discussion.
 
+use super::activity::ActivityScreen;
 use super::{
     Screen, new_id,
     pager::{self, PagerScreen},
@@ -33,6 +34,11 @@ pub const HELP: &[(&str, &str)] = &[
     ("e", "edit the comment under the cursor (yours only)"),
     ("d", "delete the comment under the cursor (yours only)"),
     ("+", "react to the comment under the cursor"),
+    ("", "Pull request"),
+    ("a A", "approve / revoke your approval"),
+    ("M", "merge (choose fast-forward, squash or three-way)"),
+    ("X", "close without merging"),
+    ("t", "activity timeline"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,9 @@ enum Target {
     File(usize),
     /// (thread index, comment index within the thread)
     Comment(usize, usize),
+    /// Index into the PR's commits.
+    Commit(usize),
+    Activity,
 }
 
 pub struct OverviewScreen {
@@ -49,6 +58,8 @@ pub struct OverviewScreen {
     cursor: usize,
     scroll: usize,
     placed: bool,
+    /// What the cursor is on, so it stays there when rows above it load.
+    focus: Option<Target>,
     targets: Vec<Target>,
     page: usize,
 }
@@ -60,15 +71,22 @@ impl OverviewScreen {
             cursor: 0,
             scroll: 0,
             placed: false,
+            focus: None,
             targets: vec![],
             page: 10,
         }
     }
 
+    fn move_to(&mut self, i: usize) {
+        self.cursor = i;
+        self.focus = self.targets.get(i).copied().filter(|t| *t != Target::None);
+    }
+
     pub fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
         let len = self.targets.len();
         if let Some(n) = ui::nav(&key) {
-            self.cursor = ui::apply_nav(self.cursor, len, self.page, n);
+            let i = ui::apply_nav(self.cursor, len, self.page, n);
+            self.move_to(i);
             return Action::None;
         }
         if ui::is_back(&key) {
@@ -86,6 +104,12 @@ impl OverviewScreen {
             match target {
                 Target::All => return Action::Push(Screen::Pager(PagerScreen::new(None))),
                 Target::File(i) => return Action::Push(Screen::Pager(PagerScreen::new(Some(i)))),
+                Target::Commit(i) => {
+                    if let Some(action) = open_commit(state, ctx.spawner, i) {
+                        return action;
+                    }
+                }
+                Target::Activity => return Action::Push(Screen::Activity(ActivityScreen::new())),
                 Target::None | Target::Comment(..) => {}
             }
         } else if key.code == KeyCode::Char('v') {
@@ -113,10 +137,18 @@ impl OverviewScreen {
                 .take(files.len())
                 .find(|(_, i)| !state.is_viewed(ctx.viewed, *i));
             match next {
-                Some((row, _)) => self.cursor = *row,
+                Some((row, _)) => {
+                    let row = *row;
+                    self.move_to(row);
+                }
                 None => ctx.info("All files viewed."),
             }
-        } else if let KeyCode::Char(c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+')) = key.code {
+        } else if key.code == KeyCode::Char('t') {
+            return Action::Push(Screen::Activity(ActivityScreen::new()));
+        } else if let KeyCode::Char(
+            c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+' | 'a' | 'A' | 'M' | 'X'),
+        ) = key.code
+        {
             match comment_key(c, target, state) {
                 Ok(action) => return action,
                 Err(e) => ctx.fail(e),
@@ -159,7 +191,9 @@ impl OverviewScreen {
             ("Tab", "next unviewed"),
             ("v", "viewed"),
             ("c", "comment"),
-            ("r", "reply"),
+            ("a", "approve"),
+            ("M", "merge"),
+            ("t", "timeline"),
             ("?", "help"),
             ("q", "back"),
         ]
@@ -184,11 +218,21 @@ impl OverviewScreen {
             && let Some(row) = self.targets.iter().position(|t| *t == Target::File(last))
         {
             self.cursor = row;
+        } else if let Some(focus) = self.focus
+            && self.targets.get(self.cursor) != Some(&focus)
+            && let Some(row) = self.targets.iter().position(|t| *t == focus)
+        {
+            self.cursor = row;
         }
         if let Some(s) = ctx.pr.as_mut() {
             s.last_file = None;
         }
         self.cursor = self.cursor.min(lines.len().saturating_sub(1));
+        self.focus = self
+            .targets
+            .get(self.cursor)
+            .copied()
+            .filter(|t| *t != Target::None);
         self.page = body.height as usize;
         self.scroll = ui::follow(self.cursor, self.scroll, self.page, lines.len());
 
@@ -212,7 +256,24 @@ impl OverviewScreen {
     }
 }
 
+/// Opens the pager on commit `i`, loading its diff the first time.
+fn open_commit(state: &mut PrState, spawner: &crate::tasks::Spawner, i: usize) -> Option<Action> {
+    let commit = state.commits.as_ref()?.as_ref().ok()?.get(i)?.clone();
+    if state.commits_requested.insert(commit.id.clone())
+        && let Some(pr) = &state.pr
+    {
+        spawner.load_commit(pr, &commit, state.generation);
+    }
+    Some(Action::Push(Screen::Pager(PagerScreen::scoped(
+        Some(commit.id),
+        None,
+    ))))
+}
+
 fn comment_key(c: char, target: Target, state: &PrState) -> Result<Action, String> {
+    if let Some(r) = super::pr_action(c, state) {
+        return r;
+    }
     if matches!(c, 'c' | 'C') {
         return Ok(Action::Edit(compose::general_comment(state)?));
     }
@@ -335,6 +396,28 @@ fn build(
             out.push(text(Line::from(verdict)));
         }
     }
+    if let Some(pr) = state.pr.as_ref().filter(|p| p.status == PrStatus::Open) {
+        let line = match &state.merge_check {
+            None => Line::styled("   Merge: checking…", p.dim()),
+            Some(Err(e)) => Line::styled(format!("   Merge: check failed: {e}"), p.error()),
+            Some(Ok(c)) if c.mergeable => Line::styled(
+                format!("   Merge: no conflicts with {}", pr.dest_ref),
+                p.ok(),
+            ),
+            Some(Ok(c)) if c.conflicts.is_empty() => {
+                Line::styled("   Merge: not mergeable", p.error())
+            }
+            Some(Ok(c)) => Line::styled(
+                format!(
+                    "   Merge: conflicts in {} file(s): {}",
+                    c.conflicts.len(),
+                    c.conflicts.join(", ")
+                ),
+                p.error(),
+            ),
+        };
+        out.push(text(line));
+    }
     out.push(text(Line::raw("")));
 
     // Files
@@ -379,6 +462,43 @@ fn build(
             }
         }
     }
+    out.push((Line::raw(""), Target::None));
+
+    // Commits
+    match &state.commits {
+        None => {
+            out.push((Line::styled(" Commits", p.heading()), Target::None));
+            out.push((Line::styled("   loading…", p.dim()), Target::None));
+        }
+        Some(Err(e)) => {
+            out.push((Line::styled(" Commits", p.heading()), Target::None));
+            out.push((
+                Line::styled(format!("   could not load: {e}"), p.error()),
+                Target::None,
+            ));
+        }
+        Some(Ok(commits)) => {
+            out.push((
+                Line::styled(format!(" Commits ({})", commits.len()), p.heading()),
+                Target::None,
+            ));
+            let msg_w = width.saturating_sub(34).max(10);
+            for (i, c) in commits.iter().enumerate() {
+                out.push((
+                    Line::from(vec![
+                        Span::styled(format!("   {} ", c.short_id()), p.key()),
+                        Span::raw(ui::pad(c.summary(), msg_w)),
+                        Span::styled(
+                            format!(" {} {}", ui::truncate(&c.author, 12), ui::age(c.date)),
+                            p.dim(),
+                        ),
+                    ]),
+                    Target::Commit(i),
+                ));
+            }
+        }
+    }
+    out.push((Line::raw("   ▸ Activity timeline"), Target::Activity));
     out.push((Line::raw(""), Target::None));
 
     // Discussion: general comments, then inline comments that can't be placed in the diff.

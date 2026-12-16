@@ -56,8 +56,12 @@ ratatui. It follows the feature set of
 | `e` / `d` | edit / delete the comment under the cursor (y/N confirm) |
 | `+` then `1`–`8` | react 👍 👎 😄 🎉 😕 ❤️ 🚀 👀 |
 
-Planned for later phases: `a`/`A` approve/revoke, `M` merge, `X` close, `s` split view,
-`|` pipe, `!` shell.
+| `a` / `A` | approve / revoke (y/N confirm) |
+| `M` | merge: `1` fast-forward, `2` squash, `3` three-way |
+| `X` | close without merging (y/N confirm) |
+| `t` (overview) | activity timeline |
+
+Planned for later phases: `s` split view, `|` pipe, `!` shell.
 
 ## Decisions
 
@@ -79,6 +83,17 @@ Planned for later phases: `a`/`A` approve/revoke, `M` merge, `X` close, `s` spli
   other line to the new one.
 - Terminal input is read on a thread that rcc pauses while the editor runs, so the
   editor never loses keystrokes.
+- **Merging** checks for conflicts against the destination *branch* first (not the commit
+  recorded on the PR, which may be stale). Fast-forward asks y/N. Squash and three-way
+  open `$EDITOR` with the merge commit message (PR title and description): saving
+  merges, an empty message cancels, as with `git merge`. The source commit is sent with
+  the merge, so it fails if new commits were pushed in the meantime.
+- Open PRs show a three-way merge check in the overview.
+- **Commits** are found by following first parents from the source tip to the merge
+  base (at most 100). Choosing one opens the pager on its diff against its first parent.
+  Comments and viewed marks belong to the whole PR, so they're off in a commit's view.
+- The **timeline** merges CodeCommit's PR events with the comments, oldest first, and
+  opens at the newest entry.
 - Myers diff from the `similar` crate, with a 2-second limit for pathological inputs.
 - Files over 20,000 lines are shown without highlighting.
 
@@ -88,8 +103,8 @@ Planned for later phases: `a`/`A` approve/revoke, `M` merge, `X` close, `s` spli
    inline and general comments, folding, search, persisted viewed state, help.
 2. **Commenting** ✅: new, inline, reply, edit, delete and react, all written in
    `$EDITOR` from a git-commit-style template.
-3. **PR actions**: approve/revoke, merge (fast-forward/squash/three-way, with a conflict
-   check first), close, showing one commit at a time, activity timeline.
+3. **PR actions** ✅: approve/revoke, merge (fast-forward/squash/three-way, with a
+   conflict check first), close, showing one commit at a time, activity timeline.
 4. **Polish**: split view (`s`, with automatic fallback on narrow terminals), `|` and `!`,
    highlighting of changed words within a line, config file
    (`~/.config/rcc/config.toml`).

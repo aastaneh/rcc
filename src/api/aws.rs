@@ -179,7 +179,7 @@ impl Api for AwsApi {
     async fn get_differences(
         &self,
         repo: &str,
-        before: &str,
+        before: Option<&str>,
         after: &str,
     ) -> Result<Vec<FileChange>> {
         let mut out = Vec::new();
@@ -189,7 +189,7 @@ impl Api for AwsApi {
                 .client
                 .get_differences()
                 .repository_name(repo)
-                .before_commit_specifier(before)
+                .set_before_commit_specifier(before.map(String::from))
                 .after_commit_specifier(after)
                 .set_next_token(token)
                 .send()
@@ -372,5 +372,227 @@ impl Api for AwsApi {
             .await
             .map_err(sdk_err)?;
         Ok(())
+    }
+
+    async fn update_approval(&self, pr_id: &str, revision: &str, approve: bool) -> Result<()> {
+        let state = if approve {
+            cc::types::ApprovalState::Approve
+        } else {
+            cc::types::ApprovalState::Revoke
+        };
+        self.client
+            .update_pull_request_approval_state()
+            .pull_request_id(pr_id)
+            .revision_id(revision)
+            .approval_state(state)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn merge_check(
+        &self,
+        repo: &str,
+        source: &str,
+        dest: &str,
+        strategy: MergeStrategy,
+    ) -> Result<MergeCheck> {
+        let option = match strategy {
+            MergeStrategy::FastForward => cc::types::MergeOptionTypeEnum::FastForwardMerge,
+            MergeStrategy::Squash => cc::types::MergeOptionTypeEnum::SquashMerge,
+            MergeStrategy::ThreeWay => cc::types::MergeOptionTypeEnum::ThreeWayMerge,
+        };
+        let resp = self
+            .client
+            .get_merge_conflicts()
+            .repository_name(repo)
+            .source_commit_specifier(source)
+            .destination_commit_specifier(dest)
+            .merge_option(option)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(MergeCheck {
+            mergeable: resp.mergeable(),
+            conflicts: resp
+                .conflict_metadata_list()
+                .iter()
+                .map(|c| c.file_path().unwrap_or("(unknown)").to_string())
+                .collect(),
+        })
+    }
+
+    async fn merge(
+        &self,
+        pr_id: &str,
+        repo: &str,
+        source_commit: &str,
+        strategy: MergeStrategy,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let message = message.map(String::from);
+        match strategy {
+            MergeStrategy::FastForward => {
+                self.client
+                    .merge_pull_request_by_fast_forward()
+                    .pull_request_id(pr_id)
+                    .repository_name(repo)
+                    .source_commit_id(source_commit)
+                    .send()
+                    .await
+                    .map_err(sdk_err)?;
+            }
+            MergeStrategy::Squash => {
+                self.client
+                    .merge_pull_request_by_squash()
+                    .pull_request_id(pr_id)
+                    .repository_name(repo)
+                    .source_commit_id(source_commit)
+                    .set_commit_message(message)
+                    .send()
+                    .await
+                    .map_err(sdk_err)?;
+            }
+            MergeStrategy::ThreeWay => {
+                self.client
+                    .merge_pull_request_by_three_way()
+                    .pull_request_id(pr_id)
+                    .repository_name(repo)
+                    .source_commit_id(source_commit)
+                    .set_commit_message(message)
+                    .send()
+                    .await
+                    .map_err(sdk_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn close(&self, pr_id: &str) -> Result<()> {
+        self.client
+            .update_pull_request_status()
+            .pull_request_id(pr_id)
+            .pull_request_status(cc::types::PullRequestStatusEnum::Closed)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        Ok(())
+    }
+
+    async fn get_commit(&self, repo: &str, id: &str) -> Result<CommitInfo> {
+        let resp = self
+            .client
+            .get_commit()
+            .repository_name(repo)
+            .commit_id(id)
+            .send()
+            .await
+            .map_err(sdk_err)?;
+        let c = resp.commit().context("commit not found")?;
+        let author = c.author();
+        Ok(CommitInfo {
+            id: c.commit_id().unwrap_or(id).to_string(),
+            message: c.message().unwrap_or_default().to_string(),
+            author: author
+                .and_then(|a| a.name())
+                .unwrap_or("unknown")
+                .to_string(),
+            date: author
+                .and_then(|a| a.date())
+                .and_then(parse_git_date)
+                .unwrap_or_default(),
+            parents: c.parents().to_vec(),
+        })
+    }
+
+    async fn get_events(&self, pr_id: &str) -> Result<Vec<ActivityEvent>> {
+        let mut out = Vec::new();
+        let mut token = None;
+        loop {
+            let resp = self
+                .client
+                .describe_pull_request_events()
+                .pull_request_id(pr_id)
+                .set_next_token(token)
+                .send()
+                .await
+                .map_err(sdk_err)?;
+            for e in resp.pull_request_events() {
+                out.push(ActivityEvent {
+                    date: to_utc(e.event_date()),
+                    actor: author_name(e.actor_arn().unwrap_or("unknown")),
+                    description: describe_event(e),
+                });
+            }
+            token = resp.next_token().map(String::from);
+            if token.is_none() {
+                break;
+            }
+        }
+        out.sort_by_key(|e| e.date);
+        Ok(out)
+    }
+}
+
+/// Git dates look like "1700000000 +0000".
+fn parse_git_date(s: &str) -> Option<DateTime<Utc>> {
+    let secs = s.split_whitespace().next()?.parse::<i64>().ok()?;
+    DateTime::from_timestamp(secs, 0)
+}
+
+fn describe_event(e: &cc::types::PullRequestEvent) -> String {
+    use cc::types::PullRequestEventType as T;
+    let Some(kind) = e.pull_request_event_type() else {
+        return "did something".into();
+    };
+    let rule = || {
+        e.approval_rule_event_metadata()
+            .and_then(|m| m.approval_rule_name())
+            .unwrap_or("")
+            .to_string()
+    };
+    match kind {
+        T::PullRequestCreated => "created this PR".into(),
+        T::PullRequestStatusChanged => match e
+            .pull_request_status_changed_event_metadata()
+            .and_then(|m| m.pull_request_status())
+        {
+            Some(cc::types::PullRequestStatusEnum::Closed) => "closed this PR".into(),
+            Some(cc::types::PullRequestStatusEnum::Open) => "reopened this PR".into(),
+            _ => "changed the PR status".into(),
+        },
+        T::PullRequestSourceReferenceUpdated => "pushed to the source branch".into(),
+        T::PullRequestMergeStateChanged => {
+            let merged = e
+                .pull_request_merged_state_changed_event_metadata()
+                .and_then(|m| m.merge_metadata())
+                .is_some_and(|m| m.is_merged());
+            if merged {
+                "merged this PR".into()
+            } else {
+                "changed the merge state".into()
+            }
+        }
+        T::PullRequestApprovalRuleCreated => format!("created approval rule \"{}\"", rule()),
+        T::PullRequestApprovalRuleDeleted => format!("deleted approval rule \"{}\"", rule()),
+        T::PullRequestApprovalRuleUpdated => format!("updated approval rule \"{}\"", rule()),
+        T::PullRequestApprovalRuleOverridden => match e
+            .approval_rule_overridden_event_metadata()
+            .and_then(|m| m.override_status())
+        {
+            Some(cc::types::OverrideStatus::Override) => "overrode the approval rules".into(),
+            Some(cc::types::OverrideStatus::Revoke) => "revoked the approval rule override".into(),
+            _ => "changed the approval rule override".into(),
+        },
+        T::PullRequestApprovalStateChanged => match e
+            .approval_state_changed_event_metadata()
+            .and_then(|m| m.approval_status())
+        {
+            Some(cc::types::ApprovalState::Approve) => "approved this PR".into(),
+            Some(cc::types::ApprovalState::Revoke) => "revoked their approval".into(),
+            _ => "changed their approval".into(),
+        },
+        other => other.as_str().to_lowercase().replace('_', " "),
     }
 }

@@ -45,10 +45,14 @@ Press `?` on any screen for its keys. The basics:
 | `C` | comment on the PR |
 | `r` `e` `d` | reply to / edit / delete the comment under the cursor |
 | `+` | react (then `1`–`8`) |
+| `a` `A` | approve / revoke |
+| `M` | merge (`1` fast-forward, `2` squash, `3` three-way) |
+| `X` | close without merging |
+| `t` | activity timeline |
 
 Comments are written in `$VISUAL` or `$EDITOR` (falling back to `vi`). Write above the
 `>8` scissors line; everything below it is context and is ignored. Save an empty message
-to cancel.
+to cancel. Squash and three-way merges open the editor too, for the merge commit message.
 
 Viewed marks are saved in `~/.local/state/rcc/viewed.json` and clear themselves when a
 file changes.
@@ -61,6 +65,11 @@ Reading needs `codecommit:ListRepositories`, `ListPullRequests`, `GetPullRequest
 
 Commenting also needs `PostCommentForPullRequest`, `PostCommentReply`, `UpdateComment`,
 `DeleteCommentContent` and `PutCommentReaction`.
+
+The commit list and timeline need `GetCommit` and `DescribePullRequestEvents`; the merge
+check needs `GetMergeConflicts`. Acting on PRs needs `UpdatePullRequestApprovalState`,
+`MergePullRequestByFastForward`, `MergePullRequestBySquash`,
+`MergePullRequestByThreeWay` and `UpdatePullRequestStatus`.
 
 ## Building
 

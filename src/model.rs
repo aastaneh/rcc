@@ -155,6 +155,58 @@ pub struct Evaluation {
     pub not_satisfied: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStrategy {
+    FastForward,
+    Squash,
+    ThreeWay,
+}
+
+impl MergeStrategy {
+    pub const ALL: [MergeStrategy; 3] = [Self::FastForward, Self::Squash, Self::ThreeWay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastForward => "fast-forward",
+            Self::Squash => "squash",
+            Self::ThreeWay => "three-way",
+        }
+    }
+}
+
+/// Result of a pre-merge check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeCheck {
+    pub mergeable: bool,
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitInfo {
+    pub id: String,
+    /// Full message; the first line is the summary.
+    pub message: String,
+    pub author: String,
+    pub date: DateTime<Utc>,
+    pub parents: Vec<String>,
+}
+
+impl CommitInfo {
+    pub fn short_id(&self) -> &str {
+        &self.id[..self.id.len().min(7)]
+    }
+    pub fn summary(&self) -> &str {
+        self.message.lines().next().unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityEvent {
+    pub date: DateTime<Utc>,
+    pub actor: String,
+    pub description: String,
+}
+
 /// Turns an IAM/STS ARN into a readable name: the last path segment.
 /// `arn:aws:sts::1:assumed-role/Dev/alice` → `alice`, `arn:aws:iam::1:user/bob` → `bob`.
 pub fn author_name(arn: &str) -> String {

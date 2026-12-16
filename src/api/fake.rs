@@ -15,6 +15,9 @@ pub enum Call {
     Update(String, String),
     Delete(String),
     React(String, String),
+    Approve(bool),
+    Merge(MergeStrategy, Option<String>),
+    Close,
 }
 
 #[derive(Default)]
@@ -27,6 +30,14 @@ pub struct FakeApi {
     pub calls: Mutex<Vec<Call>>,
     /// When set, write calls fail with this message.
     pub fail_writes: Mutex<Option<String>>,
+    /// Per-commit file lists, by the "after" commit; other diffs return `files`.
+    pub commit_files: HashMap<String, Vec<FileChange>>,
+    pub commits: Vec<CommitInfo>,
+    pub events: Vec<ActivityEvent>,
+    /// What merge checks report; None means mergeable.
+    pub merge_check: Mutex<Option<MergeCheck>>,
+    /// Status every PR takes after a merge or close.
+    pub status_override: Mutex<Option<PrStatus>>,
 }
 
 impl FakeApi {
@@ -84,14 +95,28 @@ impl Api for FakeApi {
         Ok((ids, None))
     }
     async fn get_pull_request(&self, id: &str) -> Result<PullRequest> {
-        self.prs
+        let mut pr = self
+            .prs
             .iter()
             .find(|p| p.id == id)
             .cloned()
-            .ok_or_else(|| anyhow!("no PR {id}"))
+            .ok_or_else(|| anyhow!("no PR {id}"))?;
+        if let Some(s) = *self.status_override.lock().unwrap() {
+            pr.status = s;
+        }
+        Ok(pr)
     }
-    async fn get_differences(&self, _: &str, _: &str, _: &str) -> Result<Vec<FileChange>> {
-        Ok(self.files.clone())
+    async fn get_differences(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        after: &str,
+    ) -> Result<Vec<FileChange>> {
+        Ok(self
+            .commit_files
+            .get(after)
+            .cloned()
+            .unwrap_or_else(|| self.files.clone()))
     }
     async fn get_blob(&self, _: &str, blob_id: &str) -> Result<Vec<u8>> {
         self.blobs
@@ -152,5 +177,46 @@ impl Api for FakeApi {
     async fn put_reaction(&self, id: &str, reaction: &str) -> Result<()> {
         self.record(Call::React(id.into(), reaction.into()))?;
         self.with_comment(id, |c| c.reactions = vec![(reaction.into(), 1)])
+    }
+    async fn update_approval(&self, _: &str, _: &str, approve: bool) -> Result<()> {
+        self.record(Call::Approve(approve))
+    }
+    async fn merge_check(&self, _: &str, _: &str, _: &str, _: MergeStrategy) -> Result<MergeCheck> {
+        Ok(self
+            .merge_check
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(MergeCheck {
+                mergeable: true,
+                conflicts: vec![],
+            }))
+    }
+    async fn merge(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        strategy: MergeStrategy,
+        message: Option<&str>,
+    ) -> Result<()> {
+        self.record(Call::Merge(strategy, message.map(String::from)))?;
+        *self.status_override.lock().unwrap() = Some(PrStatus::Merged);
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        self.record(Call::Close)?;
+        *self.status_override.lock().unwrap() = Some(PrStatus::Closed);
+        Ok(())
+    }
+    async fn get_commit(&self, _: &str, id: &str) -> Result<CommitInfo> {
+        self.commits
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("no commit {id}"))
+    }
+    async fn get_events(&self, _: &str) -> Result<Vec<ActivityEvent>> {
+        Ok(self.events.clone())
     }
 }

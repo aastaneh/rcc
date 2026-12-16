@@ -1,11 +1,11 @@
 //! The screen stack, input routing and shared PR state.
 
-use crate::compose::{Choice, EditIntent, Purpose, WriteOp};
+use crate::compose::{self, Answer, Choice, EditIntent, MergeNext, Purpose, WriteOp};
 use crate::diff::FileDiff;
 use crate::editor;
 use crate::model::*;
 use crate::screens::{Screen, overview::OverviewScreen, prs::PrsScreen, repos::ReposScreen};
-use crate::tasks::{Msg, Spawner};
+use crate::tasks::{Msg, Reload, Spawner};
 use crate::threads::{self, Thread};
 use crate::ui::{self, Palette};
 use crate::viewed::ViewedStore;
@@ -14,6 +14,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::{Constraint, Layout};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,6 +34,14 @@ pub struct PrState {
     pub files: Option<Vec<FileEntry>>,
     pub threads: Option<Vec<Thread>>,
     pub approvals: Option<(Vec<Approval>, Evaluation)>,
+    pub commits: Option<Result<Vec<CommitInfo>, String>>,
+    /// File lists of single commits, by commit id; loaded when first viewed.
+    pub commit_files: HashMap<String, Vec<FileEntry>>,
+    /// Commits whose diff has been asked for.
+    pub commits_requested: std::collections::HashSet<String>,
+    /// The overview's three-way merge check (open PRs only).
+    pub merge_check: Option<Result<MergeCheck, String>>,
+    pub activity: Option<Result<Vec<ActivityEvent>, String>>,
     pub errors: Vec<String>,
     /// Bumped on every change so screens know to rebuild their rows.
     pub version: u64,
@@ -51,6 +60,11 @@ impl PrState {
             files: None,
             threads: None,
             approvals: None,
+            commits: None,
+            commit_files: HashMap::new(),
+            commits_requested: Default::default(),
+            merge_check: None,
+            activity: None,
             errors: vec![],
             version: 0,
             last_file: None,
@@ -66,6 +80,15 @@ impl PrState {
                     .files
                     .as_ref()
                     .is_none_or(|f| f.iter().any(|e| e.diff.is_none())))
+    }
+
+    pub fn commit(&self, id: &str) -> Option<&CommitInfo> {
+        self.commits
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|c| c.id == id)
     }
 
     pub fn is_viewed(&self, viewed: &ViewedStore, i: usize) -> bool {
@@ -108,24 +131,46 @@ impl PrState {
                 }
                 Err(e) => self.errors.push(format!("Loading PR: {e:#}")),
             },
-            Msg::Files { result, .. } => match result {
-                Ok(files) => {
-                    self.files = Some(
-                        files
-                            .into_iter()
-                            .map(|change| FileEntry { change, diff: None })
-                            .collect(),
-                    )
+            Msg::Files { scope, result, .. } => {
+                let entries = match result {
+                    Ok(files) => files
+                        .into_iter()
+                        .map(|change| FileEntry { change, diff: None })
+                        .collect(),
+                    Err(e) => {
+                        self.errors.push(format!("Loading changes: {e:#}"));
+                        vec![]
+                    }
+                };
+                match scope {
+                    None => self.files = Some(entries),
+                    Some(c) => {
+                        self.commit_files.insert(c, entries);
+                    }
                 }
-                Err(e) => {
-                    self.files = Some(vec![]);
-                    self.errors.push(format!("Loading changes: {e:#}"))
-                }
-            },
-            Msg::FileDiff { index, result, .. } => {
-                if let Some(f) = self.files.as_mut().and_then(|f| f.get_mut(index)) {
+            }
+            Msg::FileDiff {
+                scope,
+                index,
+                result,
+                ..
+            } => {
+                let files = match scope {
+                    None => self.files.as_mut(),
+                    Some(c) => self.commit_files.get_mut(&c),
+                };
+                if let Some(f) = files.and_then(|f| f.get_mut(index)) {
                     f.diff = Some(result.map(Arc::new));
                 }
+            }
+            Msg::Commits { result, .. } => {
+                self.commits = Some(result.map_err(|e| format!("{e:#}")));
+            }
+            Msg::MergeCheck { result, .. } => {
+                self.merge_check = Some(result.map_err(|e| format!("{e:#}")));
+            }
+            Msg::Activity { result, .. } => {
+                self.activity = Some(result.map_err(|e| format!("{e:#}")));
             }
             Msg::Comments { result, .. } => match result {
                 Ok(groups) => {
@@ -315,9 +360,20 @@ impl App {
         }
         if let Some(choice) = self.choice.take() {
             if let KeyCode::Char(c) = key.code
-                && let Some(op) = choice.answer(c)
+                && let Some(answer) = choice.answer(c)
             {
-                self.write(op);
+                match answer {
+                    Answer::Write(op) => self.write(op),
+                    Answer::CheckMerge(strategy) => {
+                        if let Some(state) = &self.pr
+                            && let Some(pr) = &state.pr
+                        {
+                            self.message = Some(("Checking for conflicts…".into(), false));
+                            self.spawner
+                                .check_merge(pr, strategy, state.generation, true);
+                        }
+                    }
+                }
             } else {
                 self.message = Some(("Cancelled.".into(), false));
             }
@@ -381,7 +437,20 @@ impl App {
                 None => self.message = Some(("Cancelled (empty message).".into(), false)),
                 Some(body) => {
                     self.draft = Some((req.intent.purpose.clone(), body.clone()));
-                    self.write(WriteOp::from_edit(req.intent.purpose, body));
+                    let op = match req.intent.purpose {
+                        Purpose::MergeMessage { strategy } => {
+                            let Some(state) = &self.pr else { return };
+                            match compose::merge_op(state, strategy, Some(body)) {
+                                Ok(op) => op,
+                                Err(e) => {
+                                    self.message = Some((e, true));
+                                    return;
+                                }
+                            }
+                        }
+                        purpose => WriteOp::from_edit(purpose, body),
+                    };
+                    self.write(op);
                 }
             },
         }
@@ -440,6 +509,37 @@ impl App {
     }
 
     pub fn on_msg(&mut self, msg: Msg) {
+        if let Msg::MergeCheck {
+            pr_id,
+            generation,
+            strategy,
+            for_merge: true,
+            result,
+        } = msg
+        {
+            let Some(state) = self
+                .pr
+                .as_ref()
+                .filter(|s| s.pr_id == pr_id && s.generation == generation)
+            else {
+                return;
+            };
+            let next = result
+                .map_err(|e| format!("Merge check failed: {e:#}"))
+                .and_then(|check| compose::merge_next(state, strategy, &check));
+            match next {
+                Ok(MergeNext::Confirm(choice)) => {
+                    self.message = None;
+                    self.apply(Action::Choose(choice));
+                }
+                Ok(MergeNext::Edit(intent)) => {
+                    self.message = None;
+                    self.apply(Action::Edit(intent));
+                }
+                Err(e) => self.message = Some((e, true)),
+            }
+            return;
+        }
         if let Msg::Written {
             pr_id,
             generation,
@@ -454,11 +554,24 @@ impl App {
                 return;
             };
             match result {
-                Ok(done) => {
+                Ok((done, reload)) => {
                     self.draft = None;
                     self.message = Some((done.into(), false));
-                    self.spawner
-                        .load_comments(state.repo.clone(), pr_id, generation);
+                    match reload {
+                        Reload::Comments => {
+                            self.spawner
+                                .load_comments(state.repo.clone(), pr_id, generation)
+                        }
+                        Reload::Approvals => {
+                            if let Some(pr) = &state.pr {
+                                self.spawner.load_approvals(pr, generation);
+                            }
+                        }
+                        Reload::Everything => {
+                            let repo = state.repo.clone();
+                            self.ctx(|ctx| ctx.open_pr(&repo, &pr_id));
+                        }
+                    }
                 }
                 Err(e) => {
                     let kept = if self.draft.is_some() {
@@ -500,6 +613,22 @@ impl App {
                     state.apply(msg);
                 }
             }
+            Msg::Commits {
+                pr_id, generation, ..
+            }
+            | Msg::Activity {
+                pr_id, generation, ..
+            }
+            | Msg::MergeCheck {
+                pr_id, generation, ..
+            } => {
+                if let Some(state) = self.pr.as_mut()
+                    && &state.pr_id == pr_id
+                    && state.generation == *generation
+                {
+                    state.apply(msg);
+                }
+            }
             Msg::Written { .. } => {}
         }
     }
@@ -516,8 +645,11 @@ impl App {
             return;
         };
 
+        // Body first: the pager builds its rows there, and the title describes them.
+        self.ctx(|ctx| screen.render(f, body, ctx));
+
         let (title, right) = screen.title(self.pr.as_ref(), &self.viewed);
-        let spinner = if self.loading() {
+        let spinner = if screen.loading(self.pr.as_ref()) {
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let i = (self.started.elapsed().as_millis() / 100) as usize % frames.len();
             format!("{} ", frames[i])
@@ -531,8 +663,6 @@ impl App {
             &format!("{spinner}{right} "),
             p,
         );
-
-        self.ctx(|ctx| screen.render(f, body, ctx));
 
         if let Some(choice) = &self.choice {
             f.render_widget(
@@ -657,7 +787,35 @@ mod tests {
                     reactions: vec![(":thumbsup:".into(), 2)],
                 }],
             }]),
+            commits: vec![
+                commit("s1", "wire key through api", &["c0"]),
+                commit("c0", "add seen-set to ledger", &["d1"]),
+            ],
+            commit_files: [(
+                "c0".to_string(),
+                vec![FileChange {
+                    before: None,
+                    after: blob("n2", "README.md"),
+                    kind: ChangeKind::Added,
+                }],
+            )]
+            .into(),
+            events: vec![ActivityEvent {
+                date: Utc::now() - chrono::Duration::hours(2),
+                actor: "alice".into(),
+                description: "created this PR".into(),
+            }],
             ..Default::default()
+        }
+    }
+
+    fn commit(id: &str, msg: &str, parents: &[&str]) -> CommitInfo {
+        CommitInfo {
+            id: id.into(),
+            message: format!("{msg}\n\nbody"),
+            author: "alice".into(),
+            date: Utc::now(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
         }
     }
 
@@ -1038,6 +1196,199 @@ mod tests {
         press(&mut app, "r");
         let req = app.take_edit().unwrap();
         assert!(req.template.contains("me wrote"), "{}", req.template);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn overview(api: &Arc<FakeApi>) -> (App, UnboundedReceiver<Msg>, std::path::PathBuf) {
+        let (mut app, mut rx, dir) = app_with(api.clone(), Some("svc"), Some("7"));
+        settle(&mut app, &mut rx).await;
+        (app, rx, dir)
+    }
+
+    #[tokio::test]
+    async fn overview_shows_merge_status_commits_and_timeline() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        let s = screen(&mut app);
+        assert!(s.contains("Merge: no conflicts with main"), "{s}");
+        assert!(
+            s.contains("Commits (2)") && s.contains("c0 add seen-set to ledger"),
+            "{s}"
+        );
+        // Oldest first: c0 before s1.
+        assert!(s.find("c0 add seen").unwrap() < s.find("s1 wire key").unwrap());
+
+        press(&mut app, "t");
+        settle(&mut app, &mut rx).await;
+        let s = screen(&mut app);
+        assert!(s.contains("created this PR"), "{s}");
+        assert!(
+            s.contains("commented on src/ledger.rs:2: Should this be a BTreeSet?"),
+            "{s}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn commit_view_shows_only_that_commit() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        // Cursor starts on "All changes"; down past two files, a blank and the heading.
+        press(&mut app, "jjjjj\n");
+        settle(&mut app, &mut rx).await;
+        let s = screen(&mut app);
+        assert!(s.contains("commit c0 · 1/1 README.md"), "{s}");
+        assert!(!s.contains("ledger.rs"), "{s}");
+        press(&mut app, "c");
+        assert!(screen(&mut app).contains("Comments are shown in the All changes view"));
+        press(&mut app, "v");
+        assert!(screen(&mut app).contains("Viewed marks apply to the All changes view."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn approve_and_revoke() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        press(&mut app, "a");
+        assert!(screen(&mut app).contains("Approve PR #7? (y/N)"));
+        press(&mut app, "y");
+        settle(&mut app, &mut rx).await;
+        press(&mut app, "A");
+        assert!(screen(&mut app).contains("Revoke your approval of PR #7? (y/N)"));
+        press(&mut app, "x"); // anything but y cancels
+        press(&mut app, "A");
+        press(&mut app, "y");
+        settle(&mut app, &mut rx).await;
+        assert_eq!(calls(&api), vec![Call::Approve(true), Call::Approve(false)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn squash_merge_uses_editor_message() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        press(&mut app, "M");
+        assert!(
+            screen(&mut app).contains("Merge into main: 1 fast-forward  2 squash  3 three-way")
+        );
+        press(&mut app, "2");
+        settle(&mut app, &mut rx).await;
+        let req = app
+            .take_edit()
+            .expect("editor should open for the merge message");
+        assert!(
+            req.template
+                .starts_with("Add idempotency keys\n\nAdds idempotency keys."),
+            "{}",
+            req.template
+        );
+        let msg = req
+            .template
+            .replacen("Add idempotency keys", "Idempotency keys (#7)", 1);
+        app.finish_edit(req, Ok(msg));
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            calls(&api),
+            vec![Call::Merge(
+                MergeStrategy::Squash,
+                Some("Idempotency keys (#7)\n\nAdds idempotency keys.".into())
+            )]
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("· merged ·"), "PR should reload as merged:\n{s}");
+        press(&mut app, "M");
+        assert!(screen(&mut app).contains("This PR is merged."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fast_forward_confirms_and_empty_message_cancels_merge() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        press(&mut app, "M3");
+        settle(&mut app, &mut rx).await;
+        let req = app.take_edit().unwrap();
+        app.finish_edit(req, Ok(String::new()));
+        assert!(screen(&mut app).contains("Cancelled (empty message)."));
+
+        press(&mut app, "M1");
+        settle(&mut app, &mut rx).await;
+        assert!(screen(&mut app).contains("Fast-forward main to feature? (y/N)"));
+        press(&mut app, "y");
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            calls(&api),
+            vec![Call::Merge(MergeStrategy::FastForward, None)]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn conflicts_block_merge() {
+        let api = Arc::new(fake());
+        *api.merge_check.lock().unwrap() = Some(MergeCheck {
+            mergeable: false,
+            conflicts: vec!["src/ledger.rs".into()],
+        });
+        let (mut app, mut rx, dir) = overview(&api).await;
+        assert!(screen(&mut app).contains("Merge: conflicts in 1 file(s): src/ledger.rs"));
+        press(&mut app, "M3");
+        settle(&mut app, &mut rx).await;
+        let s = screen(&mut app);
+        assert!(s.contains("Conflicts in 1 file: src/ledger.rs"), "{s}");
+        assert!(app.take_edit().is_none());
+
+        *api.merge_check.lock().unwrap() = Some(MergeCheck {
+            mergeable: false,
+            conflicts: vec![],
+        });
+        press(&mut app, "M1");
+        settle(&mut app, &mut rx).await;
+        assert!(screen(&mut app).contains("Can't fast-forward: main has moved on."));
+        assert!(calls(&api).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn close_pr() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = overview(&api).await;
+        press(&mut app, "\n");
+        screen(&mut app);
+        // Also works from the pager.
+        press(&mut app, "X");
+        assert!(screen(&mut app).contains("Close PR #7 without merging? (y/N)"));
+        press(&mut app, "y");
+        settle(&mut app, &mut rx).await;
+        assert_eq!(calls(&api), vec![Call::Close]);
+        press(&mut app, "q");
+        assert!(screen(&mut app).contains("· closed ·"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn overview_cursor_survives_late_rows() {
+        let api = Arc::new(fake());
+        let (mut app, mut rx, dir) = app_with(api, Some("svc"), Some("7"));
+        // Collect everything, then deliver approvals and the merge check last.
+        let mut late = vec![];
+        let mut early = vec![];
+        while let Ok(Some(m)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+        {
+            match m {
+                Msg::Approvals { .. } | Msg::MergeCheck { .. } => late.push(m),
+                m => early.push(m),
+            }
+        }
+        early.into_iter().for_each(|m| app.on_msg(m));
+        screen(&mut app); // cursor placed on "All changes"
+        late.into_iter().for_each(|m| app.on_msg(m));
+        screen(&mut app);
+        press(&mut app, "j\n"); // first file
+        let s = screen(&mut app);
+        assert!(s.contains("1/2 src/ledger.rs"), "{s}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,11 +1,11 @@
 //! The diff pager: every changed file in one scrollable view, with syntax highlighting,
 //! context folding and inline comment threads.
 
-use crate::app::{Action, Ctx, PrState, Prompt, PromptKind};
+use crate::app::{Action, Ctx, FileEntry, PrState, Prompt, PromptKind};
 use crate::compose;
 use crate::diff::{DiffLine, FileDiff, LineKind};
 use crate::model::Side;
-use crate::tasks::ScreenId;
+use crate::tasks::{Scope, ScreenId};
 use crate::threads::{AUTO_FOLD_AT, Thread, ThreadItem, reaction_badges};
 use crate::ui::{self, Palette};
 use crate::viewed::ViewedStore;
@@ -38,6 +38,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("e", "edit the comment under the cursor (yours only)"),
     ("d", "delete the comment under the cursor (yours only)"),
     ("+", "react to the comment under the cursor"),
+    ("", "Pull request"),
+    ("a A", "approve / revoke your approval"),
+    ("M", "merge (choose fast-forward, squash or three-way)"),
+    ("X", "close without merging"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +83,47 @@ pub struct Row {
     pub kind: RowKind,
 }
 
+/// What the pager shows: the whole PR (with comments and viewed marks) or one commit.
+pub struct View<'a> {
+    pub state: &'a PrState,
+    /// None until the file list has loaded.
+    pub files: Option<&'a [FileEntry]>,
+    pub threads: &'a [Thread],
+    pub whole: bool,
+}
+
+impl<'a> View<'a> {
+    pub fn new(state: &'a PrState, scope: &Scope) -> Self {
+        match scope {
+            None => View {
+                state,
+                files: state.files.as_deref(),
+                threads: state.threads.as_deref().unwrap_or(&[]),
+                whole: true,
+            },
+            Some(c) => View {
+                state,
+                files: state.commit_files.get(c).map(|v| v.as_slice()),
+                threads: &[],
+                whole: false,
+            },
+        }
+    }
+
+    fn file(&self, i: usize) -> Option<&'a FileEntry> {
+        self.files?.get(i)
+    }
+
+    fn is_viewed(&self, viewed: &ViewedStore, i: usize) -> bool {
+        self.whole && self.state.is_viewed(viewed, i)
+    }
+
+    fn loading(&self) -> bool {
+        self.files
+            .is_none_or(|f| f.iter().any(|e| e.diff.is_none()))
+    }
+}
+
 /// What the cursor was on, so it can stay put when rows are rebuilt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Anchor {
@@ -90,6 +135,8 @@ enum Anchor {
 
 pub struct PagerScreen {
     pub id: ScreenId,
+    /// None for all changes, or the commit being shown.
+    pub scope: Scope,
     start_file: Option<usize>,
     placed: bool,
     rows: Vec<Row>,
@@ -112,8 +159,14 @@ pub struct PagerScreen {
 
 impl PagerScreen {
     pub fn new(start_file: Option<usize>) -> Self {
+        Self::scoped(None, start_file)
+    }
+
+    /// A pager over one commit's changes.
+    pub fn scoped(scope: Scope, start_file: Option<usize>) -> Self {
         Self {
             id: super::new_id(),
+            scope,
             start_file,
             placed: false,
             rows: vec![],
@@ -198,16 +251,17 @@ impl PagerScreen {
                 .unwrap_or(&(t.items.len() >= AUTO_FOLD_AT))
         };
         let context = if self.full { None } else { Some(context) };
+        let view = View::new(state, &self.scope);
         self.rows = build_rows(
-            state,
+            &view,
             context,
             &is_folded,
             &self.expanded,
-            width.saturating_sub(gutter_width(state)),
+            width.saturating_sub(gutter_width(&view)),
         );
         self.built = Some(key);
 
-        if !self.placed && state.files.is_some() {
+        if !self.placed && view.files.is_some() {
             self.placed = true;
             if let Some(f) = self.start_file
                 && let Some(i) = self.find_anchor(&Anchor::File(f))
@@ -264,7 +318,7 @@ impl PagerScreen {
             let row = &self.rows[i];
             if let RowKind::Hidden { start, len } = row.kind {
                 // Search inside folded context too, and unfold it on a hit.
-                if let Some(d) = file_diff(state, row.file) {
+                if let Some(d) = file_diff(&View::new(state, &self.scope), row.file) {
                     let hit = (start..start + len)
                         .find(|&j| d.text(&d.lines[j]).to_lowercase().contains(&q));
                     if let Some(j) = hit {
@@ -274,7 +328,9 @@ impl PagerScreen {
                         return None;
                     }
                 }
-            } else if row_text(state, row).is_some_and(|t| t.to_lowercase().contains(&q)) {
+            } else if row_text(&View::new(state, &self.scope), row)
+                .is_some_and(|t| t.to_lowercase().contains(&q))
+            {
                 self.cursor = i;
                 return None;
             }
@@ -286,7 +342,7 @@ impl PagerScreen {
         let Some((thread, _)) = self.comment_at() else {
             return false;
         };
-        let Some(t) = state.threads.as_ref().and_then(|t| t.get(thread)) else {
+        let Some(t) = View::new(state, &self.scope).threads.get(thread) else {
             return false;
         };
         let root = t.root().id.clone();
@@ -302,10 +358,18 @@ impl PagerScreen {
 
     /// Handles the comment keys: c C r e d +.
     fn comment_key(&self, c: char, state: &PrState) -> Result<Action, String> {
-        let under = self.comment_at().and_then(|(t, i)| {
-            let thread = state.threads.as_ref()?.get(t)?;
-            Some((thread, i))
-        });
+        if let Some(r) = super::pr_action(c, state) {
+            return r;
+        }
+        let view = View::new(state, &self.scope);
+        if !view.whole && matches!(c, 'c' | 'r' | 'e' | 'd' | '+') {
+            return Err(
+                "Comments are shown in the All changes view (q, then choose All changes).".into(),
+            );
+        }
+        let under = self
+            .comment_at()
+            .and_then(|(t, i)| Some((view.threads.get(t)?, i)));
         let need = || under.ok_or_else(|| "Move the cursor onto a comment first.".to_string());
         Ok(match c {
             'C' => Action::Edit(compose::general_comment(state)?),
@@ -374,23 +438,31 @@ impl PagerScreen {
             return Action::None;
         }
         if ui::is_back(&key) {
-            state.last_file = self.current_file();
+            if self.scope.is_none() {
+                state.last_file = self.current_file();
+            }
             return Action::Pop;
         }
         match key.code {
             KeyCode::Char(c @ (']' | '[')) => self.pending = Some(c),
             KeyCode::Tab => {
-                let Some(files) = state.files.as_ref() else {
+                let view = View::new(state, &self.scope);
+                let Some(files) = view.files else {
                     return Action::None;
                 };
                 let cur = self.current_file().unwrap_or(0);
-                if files.get(cur).is_some_and(|f| f.diff.is_some()) {
-                    state.set_viewed(ctx.viewed, cur, true);
-                }
                 let n = files.len();
-                let next = (1..=n)
-                    .map(|k| (cur + k) % n)
-                    .find(|&i| !state.is_viewed(ctx.viewed, i));
+                let next = if view.whole {
+                    if files.get(cur).is_some_and(|f| f.diff.is_some()) {
+                        state.set_viewed(ctx.viewed, cur, true);
+                    }
+                    (1..=n)
+                        .map(|k| (cur + k) % n)
+                        .find(|&i| !state.is_viewed(ctx.viewed, i))
+                } else {
+                    // Viewed marks belong to the whole PR; in a commit Tab just moves on.
+                    (cur + 1 < n).then_some(cur + 1)
+                };
                 match next.and_then(|f| self.find_anchor(&Anchor::File(f))) {
                     Some(i) => {
                         self.cursor = i;
@@ -398,6 +470,9 @@ impl PagerScreen {
                     }
                     None => ctx.info("All files viewed. q returns to the overview."),
                 }
+            }
+            KeyCode::Char('v') if self.scope.is_some() => {
+                ctx.fail("Viewed marks apply to the All changes view.");
             }
             KeyCode::Char('v') => {
                 if let Some(f) = self.current_file() {
@@ -438,7 +513,7 @@ impl PagerScreen {
                     input: String::new(),
                 });
             }
-            KeyCode::Char(c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+')) => {
+            KeyCode::Char(c @ ('c' | 'C' | 'r' | 'e' | 'd' | '+' | 'a' | 'A' | 'M' | 'X')) => {
                 match self.comment_key(c, state) {
                     Ok(action) => return action,
                     Err(e) => ctx.fail(e),
@@ -482,9 +557,17 @@ impl PagerScreen {
             None => format!("#{}", state.pr_id),
         };
         let mode = if self.full { "full" } else { "context" };
-        let right = match (self.current_file(), &state.files) {
+        let view = View::new(state, &self.scope);
+        let scope = match &self.scope {
+            None => String::new(),
+            Some(c) => match state.commit(c) {
+                Some(ci) => format!("commit {} · ", ci.short_id()),
+                None => format!("commit {} · ", &c[..c.len().min(7)]),
+            },
+        };
+        let right = match (self.current_file(), view.files) {
             (Some(f), Some(files)) if !files.is_empty() => {
-                let mark = if state.is_viewed(viewed, f) {
+                let mark = if view.is_viewed(viewed, f) {
                     " ✓"
                 } else {
                     ""
@@ -498,7 +581,7 @@ impl PagerScreen {
             }
             _ => mode.to_string(),
         };
-        (title, right)
+        (title, format!("{scope}{right}"))
     }
 
     pub fn hints(&self) -> &'static [(&'static str, &'static str)] {
@@ -530,11 +613,12 @@ impl PagerScreen {
         }
         self.drawn_cursor = self.cursor;
 
-        let gutter = gutter_width(state);
+        let view = View::new(state, &self.scope);
+        let gutter = gutter_width(&view);
         let lines: Vec<Line> = (self.scroll..self.rows.len().min(self.scroll + self.page))
             .map(|i| {
                 render_row(
-                    state,
+                    &view,
                     ctx.viewed,
                     &self.rows[i],
                     i == self.cursor,
@@ -545,7 +629,7 @@ impl PagerScreen {
             })
             .collect();
         if lines.is_empty() {
-            let msg = if state.loading() {
+            let msg = if view.loading() {
                 "  Loading…"
             } else {
                 "  No changes."
@@ -570,11 +654,8 @@ fn is_change(r: &Row) -> bool {
     )
 }
 
-fn file_diff(state: &PrState, file: usize) -> Option<&FileDiff> {
-    state
-        .files
-        .as_ref()?
-        .get(file)?
+fn file_diff<'a>(v: &View<'a>, file: usize) -> Option<&'a FileDiff> {
+    v.file(file)?
         .diff
         .as_ref()?
         .as_ref()
@@ -582,34 +663,27 @@ fn file_diff(state: &PrState, file: usize) -> Option<&FileDiff> {
         .map(|d| d.as_ref())
 }
 
-fn row_text<'a>(state: &'a PrState, row: &'a Row) -> Option<&'a str> {
+fn row_text<'a>(v: &View<'a>, row: &'a Row) -> Option<&'a str> {
     match &row.kind {
-        RowKind::Line { line, .. } => Some(file_diff(state, row.file)?.text(line)),
-        RowKind::FileHeader => Some(state.files.as_ref()?.get(row.file)?.change.path()),
+        RowKind::Line { line, .. } => Some(file_diff(v, row.file)?.text(line)),
+        RowKind::FileHeader => Some(v.file(row.file)?.change.path()),
         RowKind::CommentBody { text, .. } | RowKind::Notice(text) => Some(text),
-        RowKind::CommentHeader { thread, item, .. } => Some(
-            &state
-                .threads
-                .as_ref()?
-                .get(*thread)?
-                .items
-                .get(*item)?
-                .comment
-                .author,
-        ),
+        RowKind::CommentHeader { thread, item, .. } => {
+            Some(&v.threads.get(*thread)?.items.get(*item)?.comment.author)
+        }
         _ => None,
     }
 }
 
 /// Columns used before the code: cursor marker, two line numbers, separator and sign.
-pub fn gutter_width(state: &PrState) -> usize {
-    2 * digits(state) + 6
+pub fn gutter_width(v: &View) -> usize {
+    2 * digits(v) + 6
 }
 
-fn digits(state: &PrState) -> usize {
-    let max = state
+fn digits(v: &View) -> usize {
+    let max = v
         .files
-        .iter()
+        .into_iter()
         .flatten()
         .filter_map(|f| f.diff.as_ref()?.as_ref().ok())
         .map(|d| d.old_lines.len().max(d.new_lines.len()))
@@ -618,20 +692,20 @@ fn digits(state: &PrState) -> usize {
     max.to_string().len().max(3)
 }
 
-/// Builds every pager row.
-#[allow(clippy::needless_range_loop)] // parallel arrays indexed by diff line `context` is None for full files. `text_width` is the room
+/// Builds every pager row. `context` is None for full files. `text_width` is the room
 /// left for code and comments after the gutter.
+#[allow(clippy::needless_range_loop)] // parallel arrays indexed by diff line
 pub fn build_rows(
-    state: &PrState,
+    v: &View,
     context: Option<usize>,
     is_folded: &dyn Fn(usize, &Thread) -> bool,
     expanded: &HashSet<(usize, usize)>,
     text_width: usize,
 ) -> Vec<Row> {
-    let Some(files) = &state.files else {
+    let Some(files) = v.files else {
         return vec![];
     };
-    let threads: &[Thread] = state.threads.as_deref().unwrap_or(&[]);
+    let threads = v.threads;
 
     // Which file and line each current inline thread belongs to.
     let mut at_line: HashMap<(usize, Side, u32), Vec<usize>> = HashMap::new();
@@ -919,7 +993,7 @@ pub fn thread_lines(
 }
 
 fn render_row(
-    state: &PrState,
+    v: &View,
     viewed: &ViewedStore,
     row: &Row,
     is_cursor: bool,
@@ -936,7 +1010,7 @@ fn render_row(
     let blank_gutter = " ".repeat(gutter - 1);
     let mut line = match &row.kind {
         RowKind::FileHeader => {
-            let Some(entry) = state.files.as_ref().and_then(|f| f.get(row.file)) else {
+            let Some(entry) = v.file(row.file) else {
                 return Line::raw("");
             };
             let mut text = format!("▾ {}  {}", entry.change.path(), entry.change.kind.letter());
@@ -948,7 +1022,7 @@ fn render_row(
             if let Some(Ok(d)) = &entry.diff {
                 text.push_str(&format!("  +{} −{}", d.additions, d.deletions));
             }
-            if state.is_viewed(viewed, row.file) {
+            if v.is_viewed(viewed, row.file) {
                 text.push_str("  ✓ viewed");
             }
             let l = Line::from(vec![
@@ -972,12 +1046,7 @@ fn render_row(
             ),
         ]),
         RowKind::CommentHeader { thread, item, .. } => {
-            let Some(it) = state
-                .threads
-                .as_ref()
-                .and_then(|t| t.get(*thread))
-                .and_then(|t| t.items.get(*item))
-            else {
+            let Some(it) = v.threads.get(*thread).and_then(|t| t.items.get(*item)) else {
                 return Line::raw("");
             };
             Line::from(vec![
@@ -1006,7 +1075,7 @@ fn render_row(
             ),
         ]),
         RowKind::Line { line, .. } => {
-            let Some(diff) = file_diff(state, row.file) else {
+            let Some(diff) = file_diff(v, row.file) else {
                 return Line::raw("");
             };
             let num = |n: Option<usize>| {
@@ -1156,9 +1225,21 @@ mod tests {
     #[test]
     fn context_hides_far_lines() {
         let s = state_with(OLD, NEW, vec![]);
-        let rows = build_rows(&s, Some(1), &|_, _| false, &HashSet::new(), 80);
+        let rows = build_rows(
+            &View::new(&s, &None),
+            Some(1),
+            &|_, _| false,
+            &HashSet::new(),
+            80,
+        );
         assert_eq!(kinds(&rows), vec!["H", "~4", "c", "d", "a", "c", "~3", "_"]);
-        let full = build_rows(&s, None, &|_, _| false, &HashSet::new(), 80);
+        let full = build_rows(
+            &View::new(&s, &None),
+            None,
+            &|_, _| false,
+            &HashSet::new(),
+            80,
+        );
         assert_eq!(
             full.iter()
                 .filter(|r| matches!(r.kind, RowKind::Line { .. }))
@@ -1171,7 +1252,7 @@ mod tests {
     fn expanded_block_shows_lines() {
         let s = state_with(OLD, NEW, vec![]);
         let exp: HashSet<_> = [(0, 0)].into();
-        let rows = build_rows(&s, Some(1), &|_, _| false, &exp, 80);
+        let rows = build_rows(&View::new(&s, &None), Some(1), &|_, _| false, &exp, 80);
         assert_eq!(kinds(&rows)[..6], ["H", "c", "c", "c", "c", "c"]);
     }
 
@@ -1179,7 +1260,13 @@ mod tests {
     fn comments_attach_and_keep_their_line_visible() {
         // Comment on line 1 (far from the change) must stay visible in context mode.
         let s = state_with(OLD, NEW, vec![thread(1, 1)]);
-        let rows = build_rows(&s, Some(0), &|_, _| false, &HashSet::new(), 80);
+        let rows = build_rows(
+            &View::new(&s, &None),
+            Some(0),
+            &|_, _| false,
+            &HashSet::new(),
+            80,
+        );
         assert_eq!(kinds(&rows)[..4], ["H", "c", "C", "b"]);
     }
 
@@ -1187,7 +1274,7 @@ mod tests {
     fn long_threads_fold() {
         let s = state_with(OLD, NEW, vec![thread(6, 5)]);
         let rows = build_rows(
-            &s,
+            &View::new(&s, &None),
             Some(0),
             &|_, t| t.items.len() >= AUTO_FOLD_AT,
             &HashSet::new(),
