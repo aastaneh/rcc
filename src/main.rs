@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod compose;
 mod config;
+mod demo;
 mod diff;
 mod editor;
 mod external;
@@ -57,6 +58,9 @@ struct Cli {
     /// Print an example config file and exit
     #[arg(long)]
     print_config: bool,
+    /// Use made-up data instead of AWS (for screenshots)
+    #[arg(long, hide = true)]
+    demo: bool,
 }
 
 const AFTER_HELP: &str = "Press ? inside rcc for keybindings. Set NO_COLOR to turn colors off.
@@ -103,21 +107,32 @@ async fn main() -> Result<()> {
         Some(highlight::Highlighter::new(&theme).map_err(anyhow::Error::msg)?)
     };
 
-    let api = api::AwsApi::new(profile.as_deref(), region.as_deref()).await;
-    let profile = profile
-        .or_else(|| std::env::var("AWS_PROFILE").ok())
-        .unwrap_or_else(|| "default".into());
-    let header = format!("{profile}@{}", api.region());
+    let (api, header, viewed): (Arc<dyn api::Api>, String, viewed::ViewedStore) = if cli.demo {
+        // Viewed marks go to a throwaway file, not the user's real state.
+        let path = std::env::temp_dir().join(format!("rcc-demo-{}.json", std::process::id()));
+        (
+            Arc::new(demo::api()),
+            "demo@us-east-1".into(),
+            viewed::ViewedStore::at(path),
+        )
+    } else {
+        let api = api::AwsApi::new(profile.as_deref(), region.as_deref()).await;
+        let profile = profile
+            .or_else(|| std::env::var("AWS_PROFILE").ok())
+            .unwrap_or_else(|| "default".into());
+        let header = format!("{profile}@{}", api.region());
+        (Arc::new(api), header, viewed::ViewedStore::load())
+    };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let spawner = tasks::Spawner {
-        api: Arc::new(api),
+        api,
         tx,
         highlighter: Arc::new(highlighter),
     };
     let mut app = App::new(
         spawner,
-        viewed::ViewedStore::load(),
+        viewed,
         ui::Palette { color },
         settings,
         header,

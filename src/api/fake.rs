@@ -1,4 +1,5 @@
-//! In-memory CodeCommit for tests. Write calls are recorded and applied to the data.
+//! In-memory CodeCommit for tests and the demo. Write calls are recorded and applied to
+//! the data.
 
 use super::Api;
 use crate::model::*;
@@ -38,6 +39,9 @@ pub struct FakeApi {
     pub merge_check: Mutex<Option<MergeCheck>>,
     /// Status every PR takes after a merge or close.
     pub status_override: Mutex<Option<PrStatus>>,
+    /// Approvals and rule results to report; None gives the test defaults.
+    pub approvals: Option<Vec<Approval>>,
+    pub evaluation: Option<Evaluation>,
 }
 
 impl FakeApi {
@@ -128,12 +132,18 @@ impl Api for FakeApi {
         Ok(self.comments.lock().unwrap().clone())
     }
     async fn get_approvals(&self, _: &str, _: &str) -> Result<Vec<Approval>> {
+        if let Some(a) = &self.approvals {
+            return Ok(a.clone());
+        }
         Ok(vec![Approval {
             user: "carol".into(),
             approved: true,
         }])
     }
     async fn evaluate_rules(&self, _: &str, _: &str) -> Result<Evaluation> {
+        if let Some(e) = &self.evaluation {
+            return Ok(e.clone());
+        }
         Ok(Evaluation {
             approved: false,
             overridden: false,

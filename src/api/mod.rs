@@ -1,7 +1,6 @@
 //! The CodeCommit operations rcc needs, behind a trait so tests can use an in-memory fake.
 
 mod aws;
-#[cfg(test)]
 pub mod fake;
 
 pub use aws::AwsApi;

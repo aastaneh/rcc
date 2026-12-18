@@ -5,6 +5,26 @@ Review AWS CodeCommit pull requests in your terminal.
 rcc uses a mutt-style screen stack (repositories → pull requests → PR overview → diff
 pager) with less/vim keys, syntax-highlighted diffs and inline comment threads.
 
+![The diff pager: syntax-highlighted changes, changed words marked, and an inline review thread](docs/screenshots/diff.png)
+
+## Screenshots
+
+**Pull requests** in a repository, filterable by status and author:
+
+![The pull request list](docs/screenshots/prs.png)
+
+**The PR overview**: description, approval rules, merge check, files, commits and
+discussion. Approve, merge or close from here.
+
+![The PR overview](docs/screenshots/overview.png)
+
+**Side by side** (`s`, on terminals 120 columns or wider):
+
+![The side-by-side diff](docs/screenshots/split.png)
+
+The screenshots use made-up data; `scripts/screenshots.py` regenerates them.
+
+
 ## Install
 
 Download a prebuilt binary into `~/bin` (Linux binaries are static, so they run on any

@@ -26,7 +26,6 @@ impl ViewedStore {
         Self { path, data }
     }
 
-    #[cfg(test)]
     pub fn at(path: PathBuf) -> Self {
         let mut s = Self {
             path: Some(path),
