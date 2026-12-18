@@ -1509,21 +1509,24 @@ mod tests {
 
         let s = screen_w(&mut app, 140);
         assert!(s.contains("· split"), "{s}");
-        // The removed line and the first added line share a row.
-        let row = s
-            .lines()
-            .find(|l| l.contains("push();") && l.contains("if seen() {"));
+        // The removed line sits beside its re-indented copy, not the inserted `if`.
+        let row = s.lines().find(|l| l.matches("push();").count() == 2);
         assert!(row.is_some(), "{s}");
         let row = row.unwrap();
         assert!(
             row.find("push();").unwrap() < row.find('│').unwrap(),
             "{row}"
         );
+        let if_row = s.lines().find(|l| l.contains("if seen() {")).unwrap();
+        assert!(!if_row.contains("push();"), "{if_row}");
         // Context lines appear on both sides.
         assert!(
             s.lines().any(|l| l.matches("fn apply() {").count() == 2),
             "{s}"
         );
+
+        // Changed words keep their stronger color in side-by-side cells.
+        assert!(split_has_word_marks(&mut app, 140));
 
         press(&mut app, "s");
         let s = screen_w(&mut app, 140);
@@ -1569,5 +1572,17 @@ mod tests {
         assert!(env.contains(&("RCC_PR".into(), "7".into())), "{env:?}");
         assert!(env.iter().any(|(k, _)| k == "RCC_SOURCE_COMMIT"), "{env:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whether any cell is drawn in the "changed word" color.
+    fn split_has_word_marks(app: &mut App, width: u16) -> bool {
+        let mut t = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        t.draw(|f| app.render(f)).unwrap();
+        let emph = Palette { color: true }.add_emph().bg;
+        t.backend()
+            .buffer()
+            .content()
+            .iter()
+            .any(|c| Some(c.bg) == emph)
     }
 }

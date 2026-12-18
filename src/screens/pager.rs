@@ -3,7 +3,7 @@
 
 use crate::app::{Action, Ctx, FileEntry, PrState, Prompt, PromptKind};
 use crate::compose;
-use crate::diff::{DiffLine, FileDiff, LineKind};
+use crate::diff::{self, DiffLine, FileDiff, LineKind};
 use crate::external::Run;
 use crate::model::Side;
 use crate::patch;
@@ -956,22 +956,43 @@ fn push_line(
     width: usize,
 ) {
     let line = diff.lines[idx];
-    let (idx, line, pair, ts) = match diff.partner[idx] {
-        // Side by side, a removed line and its added partner share a row, at the
-        // removed line's place; the added line doesn't get one of its own.
-        Some(_) if split && line.kind == LineKind::Add => return,
-        Some(j) if split => {
-            let ts: Vec<usize> = anchors[idx].iter().chain(&anchors[j]).copied().collect();
-            (j, diff.lines[j], Some(idx), ts)
+    let mut push = |idx: usize, pair: Option<usize>, ts: Vec<usize>| {
+        rows.push(Row {
+            file,
+            kind: RowKind::Line {
+                idx,
+                line: diff.lines[idx],
+                pair,
+            },
+        });
+        for t in ts {
+            push_thread(rows, file, t, &threads[t], is_folded(t, &threads[t]), width);
         }
-        _ => (idx, line, None, anchors[idx].clone()),
     };
-    rows.push(Row {
-        file,
-        kind: RowKind::Line { idx, line, pair },
-    });
-    for t in ts {
-        push_thread(rows, file, t, &threads[t], is_folded(t, &threads[t]), width);
+    if !split || line.kind == LineKind::Context {
+        push(idx, None, anchors[idx].clone());
+        return;
+    }
+    // Side by side, a change block (removed lines, then added ones) is laid out all at
+    // once from its first line.
+    let starts_block = idx == 0
+        || match diff.lines[idx - 1].kind {
+            LineKind::Context => true,
+            LineKind::Add => line.kind == LineKind::Delete,
+            LineKind::Delete => false,
+        };
+    if !starts_block {
+        return;
+    }
+    for (d, a) in diff::split_rows(&diff.lines, &diff.partner, idx) {
+        match (d, a) {
+            (Some(d), Some(a)) => {
+                let ts = anchors[d].iter().chain(&anchors[a]).copied().collect();
+                push(a, Some(d), ts);
+            }
+            (Some(x), None) | (None, Some(x)) => push(x, None, anchors[x].clone()),
+            (None, None) => {}
+        }
     }
 }
 
@@ -1268,7 +1289,15 @@ fn side_cell(
         width.saturating_sub(digits + 3),
         p,
     ));
-    spans.into_iter().map(|s| s.patch_style(bg)).collect()
+    // The line's tint goes under each span, not over it: changed words carry their own,
+    // stronger background.
+    spans
+        .into_iter()
+        .map(|s| match s.style.bg {
+            Some(_) => s,
+            None => s.patch_style(bg),
+        })
+        .collect()
 }
 
 /// A diff line's code, highlighted, with changed words marked, padded to `width`.

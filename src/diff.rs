@@ -62,7 +62,7 @@ impl FileDiff {
             Some(h) => (h.highlight(path, &old_lines), h.highlight(path, &new_lines)),
             None => (None, None),
         };
-        let partner = partners(&lines);
+        let partner = partners(&lines, &old_lines, &new_lines);
         let mut words = HashMap::new();
         for (i, p) in partner.iter().enumerate() {
             if let Some(j) = *p
@@ -127,8 +127,13 @@ impl FileDiff {
     }
 }
 
-/// Pairs the i-th removed line of each change block with its i-th added line.
-fn partners(lines: &[DiffLine]) -> Vec<Option<usize>> {
+/// Pairs removed lines with added lines in each change block, keeping order on both
+/// sides. Similar lines pair first (so an inserted line doesn't shift every pair after
+/// it); the lines left between those pairs then pair up in order, as side-by-side
+/// views usually show them.
+fn partners(lines: &[DiffLine], old: &[String], new: &[String]) -> Vec<Option<usize>> {
+    /// Past this many line comparisons a block just pairs in order.
+    const MAX_COMPARISONS: usize = 10_000;
     let mut out = vec![None; lines.len()];
     let mut i = 0;
     while i < lines.len() {
@@ -144,12 +149,65 @@ fn partners(lines: &[DiffLine]) -> Vec<Option<usize>> {
         while i < lines.len() && lines[i].kind == LineKind::Add {
             i += 1;
         }
-        for k in 0..(add_start - del_start).min(i - add_start) {
-            out[del_start + k] = Some(add_start + k);
-            out[add_start + k] = Some(del_start + k);
+        let (dels, adds) = (del_start..add_start, add_start..i);
+        let mut anchors = vec![];
+        if dels.len() * adds.len() <= MAX_COMPARISONS {
+            let mut next_add = adds.start;
+            for d in dels.clone() {
+                let old_text = &old[lines[d].old.unwrap()];
+                let similar = (next_add..adds.end)
+                    .find(|&a| word_ranges(old_text, &new[lines[a].new.unwrap()]).is_some());
+                if let Some(a) = similar {
+                    anchors.push((d, a));
+                    next_add = a + 1;
+                }
+            }
+        }
+        // Pair what's left between anchors in order.
+        let (mut d0, mut a0) = (dels.start, adds.start);
+        for (d1, a1) in anchors.into_iter().chain([(dels.end, adds.end)]) {
+            for k in 0..(d1 - d0).min(a1 - a0) {
+                out[d0 + k] = Some(a0 + k);
+                out[a0 + k] = Some(d0 + k);
+            }
+            if d1 < dels.end {
+                out[d1] = Some(a1);
+                out[a1] = Some(d1);
+            }
+            (d0, a0) = (d1 + 1, a1 + 1);
         }
     }
     out
+}
+
+/// The rows of a change block side by side, in order: (removed, added) line indices.
+pub fn split_rows(
+    lines: &[DiffLine],
+    partner: &[Option<usize>],
+    start: usize,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut end = start;
+    while end < lines.len() && lines[end].kind == LineKind::Delete {
+        end += 1;
+    }
+    let adds_start = end;
+    while end < lines.len() && lines[end].kind == LineKind::Add {
+        end += 1;
+    }
+    let mut rows = vec![];
+    let mut next_add = adds_start;
+    for (d, p) in partner.iter().enumerate().take(adds_start).skip(start) {
+        match *p {
+            Some(a) => {
+                rows.extend((next_add..a).map(|x| (None, Some(x))));
+                rows.push((Some(d), Some(a)));
+                next_add = a + 1;
+            }
+            None => rows.push((Some(d), None)),
+        }
+    }
+    rows.extend((next_add..end).map(|x| (None, Some(x))));
+    rows
 }
 
 /// Splits a line into words, runs of spaces, and single other characters.
@@ -360,6 +418,39 @@ mod tests {
         assert_eq!(show(old, &f.words[&1]), vec!["seen"]);
         assert_eq!(show(new, &f.words[&3]), vec!["seen_set", ", b"]);
         assert!(!f.words.contains_key(&2));
+    }
+
+    #[test]
+    fn similar_lines_pair_across_an_insertion() {
+        let f = FileDiff::build(
+            "r.rs",
+            b"fn f() {\n    let r = capture(&a, &id).await?;\n}\n",
+            b"fn f() {\n    let key = Key::from(&h)?;\n    let r = capture(&a, &id, &key).await?;\n}\n",
+            None,
+        );
+        use LineKind::*;
+        let kinds: Vec<_> = f.lines.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, vec![Context, Delete, Add, Add, Context]);
+        assert_eq!(f.partner[1], Some(3), "the two `let r` lines pair");
+        assert_eq!(f.partner[2], None);
+        assert!(f.words.contains_key(&3));
+        assert_eq!(
+            split_rows(&f.lines, &f.partner, 1),
+            vec![(None, Some(2)), (Some(1), Some(3))]
+        );
+    }
+
+    #[test]
+    fn leftover_lines_pair_in_order() {
+        let f = FileDiff::build("t", b"x\nalpha\nbeta\n", b"x\none\ntwo\nthree\n", None);
+        assert_eq!(
+            f.partner,
+            vec![None, Some(3), Some(4), Some(1), Some(2), None]
+        );
+        assert_eq!(
+            split_rows(&f.lines, &f.partner, 1),
+            vec![(Some(1), Some(3)), (Some(2), Some(4)), (None, Some(5))]
+        );
     }
 
     #[test]

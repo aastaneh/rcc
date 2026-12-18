@@ -364,7 +364,7 @@ impl PrsScreen {
             rows,
             [
                 Constraint::Length(5),
-                Constraint::Fill(3),
+                Constraint::Fill(2),
                 Constraint::Max(16),
                 Constraint::Fill(1),
                 Constraint::Length(4),
